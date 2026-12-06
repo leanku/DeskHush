@@ -1,0 +1,36 @@
+# macOS
+.DS_Store
+._*
+
+# Build artifacts
+build/
+dist/
+DerivedData/
+.build/
+bin/
+obj/
+
+# Xcode / SwiftPM
+*.xcodeproj
+!Package.swift
+xcuserdata/
+*.xcscheme_*
+*.xcuserstate
+.swiftpm/
+
+# Visual Studio / .NET
+.vs/
+*.user
+*.suo
+project.lock.json
+
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# Logs
+*.log
+
+# Local working data (WorkBuddy project memory, machine-only)
+.workbuddy/
