@@ -25,7 +25,7 @@ DeskHush/
 │   ├── Search.swift
 │   ├── Settings.swift
 │   └── SelfTest.swift
-├── windows/                # Windows 端（对齐 DesktopDance 的 windows/ 布局）
+├── windows/                # Windows 端（独立目录，含 csproj 与 src/）
 │   ├── DeskHush.csproj
 │   ├── app.manifest
 │   └── src/                # C# 源码（PascalCase，一个模块一个文件）

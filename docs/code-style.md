@@ -5,16 +5,16 @@
 ## 1. 通用原则（两端一致）
 
 1. **零第三方依赖**：不引入任何包管理器依赖；需要的能力用平台原生 API 实现。
-2. **一个模块一个文件**：文件名与主类型同名（对齐 DesktopDance 的 `Panel.swift` / `AppIndex.swift` 组织方式）。新增逻辑优先找现有模块落位，超过 300 行的文件允许按职责拆分，拆出的文件名保持 PascalCase。
+2. **一个模块一个文件**：文件名与主类型同名（如 `Panel.swift` / `AppIndex.swift`）。新增逻辑优先找现有模块落位，超过 300 行的文件允许按职责拆分，拆出的文件名保持 PascalCase。
 3. **术语表**：两端同构概念必须用同一英文命名（见 tech-design §4）：`AppEntry`、`LayoutMode`、`TransitionEffect`、`HushView`、`State { normal ⇄ hushed }`。不造同义新词。
 4. **魔法数字不留**：动画时长、图标尺寸、缓存上限一律提为常量并注释单位与来由。
 5. **注释用中文 `///`**，解释"为什么"，不逐行翻译代码。
 
-## 2. Swift（macOS 端，Swift 5.x，对齐 DesktopDance 风格）
+## 2. Swift（macOS 端，Swift 5.x）
 
 ### 格式
 
-- 4 空格缩进，左花括号不换行（与 DesktopDance 现有代码一致）
+- 4 空格缩进，左花括号不换行
 - 单表达式函数允许写在一行：`func lerp(_ a: F, _ b: F, _ t: F) -> F { a + (b - a) * t }`
 
 ### 命名
@@ -29,7 +29,7 @@
 ### 健壮性
 
 - 禁止 `!` 强制解包与 `try!`；可预期失败用 `guard let` + 注释说明失败时可接受的降级行为
-- `@inline(__always)` 仅用于热路径小函数（对齐 DesktopDance 用法），不滥用
+- `@inline(__always)` 仅用于热路径小函数，不滥用
 - 主线程只做 UI；扫描/缓存 IO 一律后台队列
 
 ### 平台注意（对应 tech-design）
