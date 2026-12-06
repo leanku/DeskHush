@@ -1,6 +1,18 @@
 # DeskHush 文件与目录规范
 
-> 配套：提交规范见 [CONTRIBUTING.md](../CONTRIBUTING.md)，代码规范见 [code-style.md](code-style.md)。
+> 配套：提交规范见 [../CONTRIBUTING.md](../CONTRIBUTING.md)，代码规范见 [code-style.md](code-style.md)。
+>
+> **本文档属内部文档**（随 `internal/` 独立仓库管理，不入公开库）。
+
+## 0. 公开与内部的文档分流
+
+| 目录 | 内容 | 版本管理 |
+|------|------|----------|
+| `docs/` | **公开文档**：用户指南、FAQ、发布说明、截图 | 主仓库，随开源发布 |
+| `internal/` | **内部文档**：PRD、技术设计、代码/文件规范 | 独立本地 git 仓库，主仓库 .gitignore 排除，永不公开 |
+
+- 内部文档改动在 `internal/` 仓库内提交；代码与内部文档不在同一提交（不同仓库），但属同一工作单元时须同日完成，不允许代码先行、文档滞后跨天。
+- `docs/` 中任何公开文档不得泄露内部决策细节（里程碑人日、竞品对比等）。
 
 ## 1. 目录结构（目标态）
 
@@ -34,12 +46,13 @@ DeskHush/
 │       └── ...
 ├── assets/                 # 双端共用的图标源文件（svg/icns/ico 源）
 ├── Localization/           # 文案本地化资源
-├── docs/                   # 文档与小写连字符命名（唯一允许的文档目录）
+├── docs/                   # 公开文档（小写连字符）：用户指南/发布说明等，随开源发布
+│   └── img/                # 公开文档配图，kebab-case：m0-panel-mac.png
+├── internal/               # 内部文档：PRD/技术设计/规范，独立 git 仓库，永不公开
 │   ├── prd.md
 │   ├── tech-design.md
 │   ├── code-style.md
-│   ├── file-conventions.md
-│   └── img/                # 文档配图，kebab-case：m0-panel-mac.png
+│   └── file-conventions.md
 └── tools/                  # 开发辅助脚本（自检辅助、缓存清理等）
 ```
 
@@ -58,7 +71,7 @@ DeskHush/
 ## 3. 根目录纪律
 
 - 根目录**只放**社区标准文件 + 工程入口文件（Package.swift / csproj / 构建脚本），不放自创命名的散文档
-- 新文档一律进 `docs/`；两个 README 是唯一允许在根目录的大文档
+- 公开文档进 `docs/`，内部文档进 `internal/`（各自仓库提交）；两个 README 是唯一允许在根目录的大文档
 - 任何新文档必须在 README 或所属文档中挂上链接，不允许孤儿文档
 
 ## 4. 不入库内容（.gitignore 已覆盖）
