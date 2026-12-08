@@ -1,23 +1,52 @@
 import AppKit
 import QuickLookThumbnailing
 
-// MARK: - 启动台网格（M1）
-// 经典 Grid 排列 + Launchpad 式分页：整页放不下的条目进下一页，底部圆点可点击切换，
-// 触控板横扫 / 滚轮翻页，方向键跨页移动选中。LayoutEngine 协议在 M2 抽象出多布局时引入。
+// MARK: - 启动台布局（M1 Grid + M3 排列扩展，tech-design §8.1）
+// LauncherLayout 协议统一 Panel 对布局的访问；Grid 是基准实现（对齐原生启动台，
+// 含分页/翻页/拖拽排序/文件夹成组），Honeycomb/Ring/Shelf 共享 GridCell，
+// 排列由常用度/几何决定，不开放手动排序（PRD §4.1）。
+
+protocol LauncherLayout: NSView {
+    func update(entries: [Entry])
+    var onActivate: ((Entry) -> Void)? { get set }
+    var itemCount: Int { get }
+    var pageCount: Int { get }
+    var pageIndex: Int { get }
+    /// 当前可见 cell（过渡效果动画用，tech-design §8.2）
+    var visibleCells: [NSView] { get }
+    func activateSelected()
+    func moveSelection(dx: Int, dy: Int)
+    func flipPage(_ delta: Int)
+}
+
+extension LauncherLayout {
+    // 非分页布局的默认语义
+    var pageCount: Int { 1 }
+    var pageIndex: Int { 0 }
+    func flipPage(_ delta: Int) {}
+}
+
+// MARK: - Grid 经典网格（默认，对齐原生启动台）
 
 /// 分页网格视图：flipped 坐标，铺满父容器（搜索框以下的全部区域）。
-final class GridView: NSView {
+final class GridView: NSView, LauncherLayout {
 
     private(set) var entries: [Entry] = []
     private var cells: [GridCell] = []
     private(set) var pageIndex = 0
-    private(set) var selectedIndex: Int?
+    private var selectedIndex: Int?
     private var scrollAccum: CGFloat = 0
     private var dotsContainer: NSView?
     private var dotViews: [DotView] = []
 
     /// 点击/回车激活一个条目
     var onActivate: ((Entry) -> Void)?
+    /// 拖拽排序落位（写 entryOrder 后由 Panel 重新组合刷新）
+    var onOrderChanged: (() -> Void)?
+    /// 拖 A 落到 B 上建组/入夹（Panel 决定 FolderStore 操作）
+    var onMerge: ((_ dragged: Entry, _ target: Entry) -> Void)?
+    /// 文件夹面板内把成员拖出面板（Panel 移出成员并关闭面板）
+    var onDraggedOutside: ((Entry) -> Void)?
 
     enum Const {
         // 每页固定 5 行 × 7 列，对齐原生启动台默认密度（tech-design「启动台视觉规格」）
@@ -41,9 +70,16 @@ final class GridView: NSView {
         static let dragThreshold: CGFloat = 40
         static let flipDuration: TimeInterval = 0.3
         static let flipOffset: CGFloat = 60      // 新页滑入位移
+        // 拖拽排序（PRD §4.1）
+        static let reorderDelay: TimeInterval = 0.35    // 按住 350ms 进入重排
+        static let reorderDuration: TimeInterval = 0.15 // 让位动画
+        static let mergeHoverZone: CGFloat = 0.3        // 落点距目标中心 < 0.3 格宽 = 合并意图
+        static let mergeHoverDelay: TimeInterval = 0.2  // 悬停 200ms 才算建组意图
+        static let draggedScale: CGFloat = 1.12
     }
 
     var itemCount: Int { entries.count }
+    var visibleCells: [NSView] { cells.filter { !$0.isHidden } }
 
     // MARK: 分页几何
 
@@ -65,7 +101,7 @@ final class GridView: NSView {
     func update(entries newEntries: [Entry]) {
         entries = newEntries
         cells.forEach { $0.removeFromSuperview() }
-        cells = entries.map { GridCell(entry: $0, target: self) }
+        cells = entries.map { GridCell(entry: $0) }
         cells.forEach { addSubview($0) }
         pageIndex = min(pageIndex, pageCount - 1)
         selectedIndex = entries.isEmpty ? nil : pageIndex * pageCapacity
@@ -103,8 +139,27 @@ final class GridView: NSView {
             let x = startX + CGFloat(inPage % cols) * (Const.cellWidth + gapX)
             let y = startY + CGFloat(inPage / cols) * (Const.cellHeight + gapY)
             cell.frame = NSRect(x: x, y: y, width: Const.cellWidth, height: Const.cellHeight)
+            cell.applyMetrics(cellWidth: Const.cellWidth, cellHeight: Const.cellHeight, iconSize: Const.iconSize)
             cell.isHidden = page != pageIndex
         }
+    }
+
+    /// 第 i 个可见 cell 的落位 frame（拖拽让位预览复用同一套几何）
+    private func targetFrame(forVisibleIndex i: Int) -> NSRect {
+        let cols = columnCount
+        let capacity = pageCapacity
+        let colsSpan = CGFloat(cols) * Const.cellWidth + CGFloat(cols - 1) * Const.minGapX
+        let gapX = min(Const.maxGapX, max(Const.minGapX, (bounds.width - 2 * Const.padding - colsSpan) / CGFloat(max(1, cols - 1))))
+        let rowsSpan = CGFloat(rowCount) * Const.cellHeight + CGFloat(rowCount - 1) * Const.minGapY
+        let gapY = min(Const.maxGapY, max(Const.minGapY, (bounds.height - 2 * Const.padding - rowsSpan) / CGFloat(max(1, rowCount - 1))))
+        let gridWidth = CGFloat(cols) * Const.cellWidth + CGFloat(cols - 1) * gapX
+        let gridHeight = CGFloat(rowCount) * Const.cellHeight + CGFloat(rowCount - 1) * gapY
+        let startX = (bounds.width - gridWidth) / 2
+        let startY = max(Const.padding, (bounds.height - gridHeight) / 2)
+        let inPage = i % capacity
+        let x = startX + CGFloat(inPage % cols) * (Const.cellWidth + gapX)
+        let y = startY + CGFloat(inPage / cols) * (Const.cellHeight + gapY)
+        return NSRect(x: x, y: y, width: Const.cellWidth, height: Const.cellHeight)
     }
 
     // MARK: 翻页
@@ -142,33 +197,31 @@ final class GridView: NSView {
         }
     }
 
-    /// 新页格子从拖动方向一侧滑入 + 淡入（对齐原生启动台的方向感）
+    /// 新页格子从拖动方向一侧弹簧滑入 + 淡入（CASpringAnimation，轻微错峰 + 纵深缩放）
     private func animateIncomingPage(direction: Int) {
         let incoming = cells.filter { !$0.isHidden }
         guard !incoming.isEmpty else { return }
         let offset: CGFloat = direction > 0 ? Const.flipOffset : -Const.flipOffset
-        var finals: [(cell: GridCell, origin: NSPoint)] = []
-        for cell in incoming {
-            finals.append((cell, cell.frame.origin))
-            cell.frame = NSRect(
-                x: cell.frame.origin.x + offset,
-                y: cell.frame.origin.y,
-                width: cell.frame.width, height: cell.frame.height
-            )
+        for (i, cell) in incoming.enumerated() {
+            // 模型 frame 已是落定位置，layer 从偏移处弹簧滑入（丝滑不生硬）
+            cell.layerSpring(fromOffset: offset, dy: 0, delay: TimeInterval(i) * 0.003)
+            cell.layerScale(1.06, then: 1.0, duration: 0.3, delay: TimeInterval(i) * 0.003)
             cell.alphaValue = 0
-        }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = Const.flipDuration
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            for (cell, origin) in finals {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 cell.animator().alphaValue = 1
-                cell.animator().setFrameOrigin(origin)
             }
         }
     }
 
     override func scrollWheel(with event: NSEvent) {
-        // 触控板横扫优先；普通滚轮（非精确 delta）一格就翻一页
+        // 稳定性（M3 反馈）：①触控板松手后的惯性阶段（momentum）不翻页，否则一次轻扫连翻多页；
+        // ②停顿 >0.25s 视为新手势，累积清零，避免上个手势的残留累积造成误翻
+        guard event.momentumPhase.isEmpty else { return }
+        let now = CACurrentMediaTime()
+        if now - lastScrollAt > 0.25 { scrollAccum = 0 }
+        lastScrollAt = now
         let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
         let delta = abs(dx) > abs(dy) ? dx : dy
         let threshold = event.hasPreciseScrollingDeltas ? Const.trackpadThreshold : Const.wheelThreshold
@@ -248,30 +301,58 @@ final class GridView: NSView {
         if delta != 0 { flipPage(delta) }
     }
 
-    // MARK: 鼠标：按住拖动翻页、松手才算点击（对齐原生启动台）
+    // MARK: 鼠标：按住拖动翻页、松手才算点击；按住 350ms 进入拖拽排序（PRD §4.1）
     // 教训（tech-design 交互条目）：mouseDown 立即启动/收起会让拖动手势永远无法开始。
+    // 手势互斥：快速水平大幅位移 = 翻页；按住静止超时 = 重排。先触发者生效。
 
     private var pressEntry: Entry?
+    private var pressPoint: NSPoint?
     private var dragAccum: CGFloat = 0
     private var didDrag = false
+    private var reorderTimer: Timer?
+    private var lastScrollAt: TimeInterval = 0
+
+    // 重排状态
+    private var reordering = false
+    private var draggedIndex: Int?
+    private var mergeHover: (index: Int, since: TimeInterval)?
+    private var outsideNotified = false
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         pressEntry = cellEntry(at: p)
+        pressPoint = p
         dragAccum = 0
         didDrag = false
+        if pressEntry != nil {
+            startReorderTimer()
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if reordering {
+            if let p = pressPoint { updateReorder(at: p) }
+            return
+        }
+        let p = convert(event.locationInWindow, from: nil)
         dragAccum += event.deltaX
         if abs(dragAccum) > Const.dragThreshold {
             didDrag = true
+            cancelReorderTimer()
             flipPage(dragAccum < 0 ? 1 : -1)
             dragAccum = 0
+        } else {
+            pressPoint = p   // 缓慢移动时跟随，350ms 后以此处为拖起位置
         }
     }
 
     override func mouseUp(with event: NSEvent) {
+        cancelReorderTimer()
+        if reordering {
+            finishReorder()
+            pressEntry = nil
+            return
+        }
         guard !didDrag else { return }
         if let entry = pressEntry {
             onActivate?(entry)
@@ -279,11 +360,147 @@ final class GridView: NSView {
             PanelController.shared.dismiss()   // 空白处点击 = 收起
         }
         pressEntry = nil
+        pressPoint = nil
     }
 
     /// 命中测试：点落在哪个未隐藏格子上（格子间无重叠，直接按 frame 判断）
     private func cellEntry(at p: NSPoint) -> Entry? {
         cells.first { !$0.isHidden && NSPointInRect(p, $0.frame) }?.entry
+    }
+
+    // MARK: 拖拽排序与文件夹成组
+
+    private func startReorderTimer() {
+        cancelReorderTimer()
+        reorderTimer = Timer.scheduledTimer(withTimeInterval: Const.reorderDelay, repeats: false) { [weak self] _ in
+            self?.beginReorder()
+        }
+    }
+
+    private func cancelReorderTimer() {
+        reorderTimer?.invalidate()
+        reorderTimer = nil
+    }
+
+    private func beginReorder() {
+        guard let p = pressPoint, let idx = cells.firstIndex(where: { !$0.isHidden && NSPointInRect(p, $0.frame) }) else { return }
+        reordering = true
+        draggedIndex = idx
+        mergeHover = nil
+        outsideNotified = false
+        cells[idx].setDragged(true)
+        // 置顶被拖格子（让位动画中不被相邻格子遮挡）
+        cells[idx].removeFromSuperview()
+        addSubview(cells[idx])
+    }
+
+    private func updateReorder(at p: NSPoint) {
+        guard let idx = draggedIndex, idx < cells.count else { return }
+        let dragged = cells[idx]
+
+        // 被拖格子跟手（中心 = 鼠标）
+        var frame = dragged.frame
+        frame.origin = NSPoint(x: p.x - frame.width / 2, y: p.y - frame.height / 2)
+        dragged.frame = frame
+
+        // 拖出面板（文件夹成员移出，PRD §4.1）：只通知一次
+        if let entry = pressEntry, !outsideNotified, let w = window {
+            let screenPoint = NSEvent.mouseLocation
+            let inWindow = w.convertFromScreen(NSRect(origin: screenPoint, size: .zero)).origin
+            let local = convert(inWindow, from: nil)
+            if !NSPointInRect(local, bounds) {
+                outsideNotified = true
+                reordering = false
+                dragged.setDragged(false)
+                pressEntry = nil
+                onDraggedOutside?(entry)
+                return
+            }
+        }
+
+        // 找落点目标：本页内最近的其它格子
+        let capacity = pageCapacity
+        let pageStart = pageIndex * capacity
+        let pageEnd = min(cells.count, pageStart + capacity)
+        var target = -1
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for i in pageStart..<pageEnd where i != idx {
+            let c = cells[i].frame
+            let center = NSPoint(x: c.midX, y: c.midY)
+            let d = hypot(center.x - p.x, center.y - p.y)
+            if d < bestDist { bestDist = d; target = i }
+        }
+        guard target >= 0 else { return }
+
+        // 合并意图：落点贴近目标中心并悬停 200ms（PRD §4.1）
+        let nearCenter = bestDist < Const.cellWidth * Const.mergeHoverZone
+        if nearCenter {
+            if mergeHover?.index != target {
+                mergeHover = (target, CACurrentMediaTime())
+                cells[target].setMergeHint(false)
+            } else if let since = mergeHover?.since, CACurrentMediaTime() - since >= Const.mergeHoverDelay {
+                cells[target].setMergeHint(true)   // 白框高亮 = 松手建组
+            }
+        } else {
+            if let hoverIndex = mergeHover?.index { cells[hoverIndex].setMergeHint(false) }
+            mergeHover = nil
+        }
+
+        // 排序让位预览：目标格平滑挪到被拖格原位（两两交换链的第一步）
+        if !nearCenter, target != idx {
+            cells[target].setMergeHint(false)
+            let origin = targetFrame(forVisibleIndex: idx).origin
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = Const.reorderDuration
+                ctx.allowsImplicitAnimation = true
+                cells[target].setFrameOrigin(cells[target].frame.origin)
+                cells[target].animator().setFrameOrigin(origin)
+            }
+        }
+    }
+
+    private func finishReorder() {
+        guard let idx = draggedIndex, idx < cells.count else {
+            reordering = false; draggedIndex = nil; return
+        }
+        let dragged = cells[idx]
+        dragged.setDragged(false)
+        reordering = false
+
+        // 1) 合并建组（悬停满 200ms 才算）
+        if let hover = mergeHover, hover.index < cells.count,
+           CACurrentMediaTime() - hover.since >= Const.mergeHoverDelay {
+            cells[hover.index].setMergeHint(false)
+            mergeHover = nil
+            draggedIndex = nil
+            if let entry = pressEntry {
+                onMerge?(entry, cells[hover.index].entry)
+            }
+            pressEntry = nil
+            return
+        }
+        mergeHover = nil
+
+        // 2) 排序落位：找最近格子交换（order 写回后 Panel 重新组合刷新）
+        let p = convert(window.map { $0.convertFromScreen(NSRect(origin: NSEvent.mouseLocation, size: .zero)).origin } ?? .zero, from: nil)
+        let capacity = pageCapacity
+        let pageStart = pageIndex * capacity
+        let pageEnd = min(cells.count, pageStart + capacity)
+        var target = -1
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for i in pageStart..<pageEnd where i != idx {
+            let c = cells[i].frame
+            let d = hypot(c.midX - p.x, c.midY - p.y)
+            if d < bestDist { bestDist = d; target = i }
+        }
+        draggedIndex = nil
+        pressEntry = nil
+        guard target >= 0, bestDist < Const.cellWidth * 1.2 else {
+            needsLayout = true   // 没有有效落点：弹回原位
+            return
+        }
+        EntryOrder.move(entries: entries, from: idx, to: target)
+        onOrderChanged?()
     }
 }
 
@@ -315,34 +532,29 @@ final class DotView: NSView {
     }
 }
 
-/// 单个格子：图标在上、名称在图标正下方（flipped 坐标）。
-/// 左键按下/拖动/松手由 GridView 统一处理（支持拖动翻页）；右键菜单在这里。
+/// 单个条目格子：图标在上、名称在图标正下方（flipped 坐标）。
+/// 三种布局共享；视觉尺寸由 applyMetrics 按布局需要调整（tech-design §8.1）。
+/// 左键按下/拖动/松手由所属布局统一处理；右键菜单在这里。
 final class GridCell: NSView {
 
     let entry: Entry
-    private weak var grid: GridView?
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    // 视觉状态：选中/拖拽都用图标放大表达（M3 反馈：白底背景太丑，改放大图标）
+    private var selected = false
+    private var dragging = false
+    private var metrics = (cellWidth: GridView.Const.cellWidth, iconSize: GridView.Const.iconSize)
 
-    init(entry: Entry, target: GridView) {
+    init(entry: Entry) {
         self.entry = entry
-        self.grid = target
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 12
 
-        iconView.frame = NSRect(
-            x: (GridView.Const.cellWidth - GridView.Const.iconSize) / 2,
-            y: 10, width: GridView.Const.iconSize, height: GridView.Const.iconSize
-        )
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.image = entry.icon
         addSubview(iconView)
 
-        label.frame = NSRect(
-            x: 0, y: 10 + GridView.Const.iconSize + 6,
-            width: GridView.Const.cellWidth, height: 44
-        )
         label.stringValue = entry.name
         label.font = .systemFont(ofSize: 13)
         label.textColor = .white
@@ -365,16 +577,86 @@ final class GridCell: NSView {
 
     override var isFlipped: Bool { true }
 
+    /// 按布局给出的视觉尺寸重排内部子视图（不同排列模式的格子大小不同）
+    private var lastMetrics: (w: CGFloat, h: CGFloat, icon: CGFloat)?
+
+    func applyMetrics(cellWidth: CGFloat, cellHeight: CGFloat, iconSize: CGFloat) {
+        // 尺寸几乎没变时只落地 frame.size，跳过子视图重排（星球/蜂窝逐帧动画的热点路径）
+        if let m = lastMetrics,
+           abs(m.w - cellWidth) < 0.5, abs(m.h - cellHeight) < 0.5, abs(m.icon - iconSize) < 0.5 {
+            frame.size = NSSize(width: cellWidth, height: cellHeight)
+            return
+        }
+        lastMetrics = (cellWidth, cellHeight, iconSize)
+        frame.size = NSSize(width: cellWidth, height: cellHeight)
+        metrics = (cellWidth: cellWidth, iconSize: iconSize)
+        updateSelectionVisual()
+        label.frame = NSRect(
+            x: 0, y: 10 + iconSize + 6,
+            width: cellWidth, height: 44
+        )
+    }
+
+    /// 选中/拖拽视觉：图标放大 + 白色柔光晕，无底色（M3 反馈后改为放大效果）
+    private func updateSelectionVisual() {
+        let scale: CGFloat = dragging ? GridView.Const.draggedScale : (selected ? 1.28 : 1.0)
+        let size = metrics.iconSize * scale
+        iconView.frame = NSRect(
+            x: (metrics.cellWidth - size) / 2,
+            y: 10 + (metrics.iconSize - size) / 2, width: size, height: size
+        )
+        layer?.backgroundColor = NSColor.clear.cgColor
+        // 选中态光晕：图标轮廓外一圈白色柔光（阴影画在图标图层上，不遮挡内容）
+        iconView.wantsLayer = true
+        iconView.layer?.shadowColor = NSColor.white.cgColor
+        iconView.layer?.shadowOpacity = selected ? 0.7 : 0
+        iconView.layer?.shadowRadius = selected ? 14 : 0
+        iconView.layer?.shadowOffset = .zero
+        // 选中态标签加粗，远看也能分辨焦点在哪
+        label.font = selected ? .boldSystemFont(ofSize: 13) : .systemFont(ofSize: 13)
+    }
+
+    /// Honeycomb 外环太小放不下标签（tech-design §8.1）
+    func setLabel(hidden: Bool) {
+        label.isHidden = hidden
+    }
+
     func setSelected(_ selected: Bool) {
-        layer?.backgroundColor = selected
+        self.selected = selected
+        updateSelectionVisual()
+    }
+
+    /// 拖拽建组悬停提示（复用白框语义，与"选中放大"分离）
+    func setMergeHint(_ on: Bool) {
+        layer?.backgroundColor = on
             ? NSColor.white.withAlphaComponent(0.22).cgColor
             : NSColor.clear.cgColor
     }
 
+    /// 拖拽中：抬升 + 投影（PRD §4.1「抬升放大 1.1x + 投影」）
+    func setDragged(_ on: Bool) {
+        dragging = on
+        updateSelectionVisual()
+        layer?.shadowOpacity = on ? 0.45 : 0
+        layer?.shadowRadius = on ? 10 : 0
+        layer?.shadowOffset = .zero
+    }
+
     override func rightMouseDown(with event: NSEvent) {
         let menu = NSMenu()
-        menu.addItem(withTitle: "在 Finder 中显示", action: #selector(revealInFinder), keyEquivalent: "")
-        menu.addItem(withTitle: "从启动台隐藏", action: #selector(hideFromLauncher), keyEquivalent: "")
+        if entry.kind == .folder {
+            menu.addItem(withTitle: "解散文件夹", action: #selector(dissolveFolder), keyEquivalent: "")
+        } else if entry.folderID == nil {
+            menu.addItem(withTitle: "在 Finder 中显示", action: #selector(revealInFinder), keyEquivalent: "")
+            menu.addItem(withTitle: "从启动台隐藏", action: #selector(hideFromLauncher), keyEquivalent: "")
+            if entry.kind == .desktopFile {
+                // 桌面显示例外（PRD §4：收拢时保持桌面显示）
+                let visible = DesktopVisibleStore.contains(entry.hiddenKey)
+                let title = visible ? "恢复收起（不在桌面显示）" : "收拢时保持桌面显示"
+                menu.addItem(withTitle: title, action: #selector(toggleDesktopVisible), keyEquivalent: "")
+            }
+        }
+        guard !menu.items.isEmpty else { return }
         menu.items.forEach { $0.target = self }
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
@@ -385,6 +667,21 @@ final class GridCell: NSView {
 
     @objc private func hideFromLauncher() {
         PanelController.shared.hide(entry: entry)
+    }
+
+    /// 桌面显示例外开关（tech-design §8.6：广播驱动桌面层即时增删）
+    @objc private func toggleDesktopVisible() {
+        if DesktopVisibleStore.contains(entry.hiddenKey) {
+            DesktopVisibleStore.remove(key: entry.hiddenKey)
+        } else {
+            DesktopVisibleStore.add(key: entry.hiddenKey)
+        }
+    }
+
+    @objc private func dissolveFolder() {
+        guard let id = entry.folderID else { return }
+        FolderStore.dissolve(id: id)
+        PanelController.shared.reloadGridPublic()
     }
 
     /// 桌面文件用 QuickLook 缩略图升级占位图标（图片/视频等有缩略图的文件类型）
@@ -402,5 +699,730 @@ final class GridCell: NSView {
                 self?.iconView.image = rep.nsImage
             }
         }
+    }
+}
+
+// MARK: - 布局几何共享工具
+
+enum LayoutGeometry {
+    /// 重建格子（三布局通用）
+    static func makeCells(entries: [Entry], in view: NSView) -> [GridCell] {
+        let cells = entries.map { GridCell(entry: $0) }
+        cells.forEach { view.addSubview($0) }
+        return cells
+    }
+}
+
+// MARK: - Honeycomb 蜂窝（tech-design §8.1：六边形环、中心最常用、外环缩小渐隐）
+
+final class HoneycombView: NSView, LauncherLayout {
+
+    private var entries: [Entry] = []
+    private var cells: [GridCell] = []
+    private var selectedIndex: Int?
+    // Apple Watch 式滚动（M3 反馈）：滚轮/拖动写入 panTarget，显示位置缓动跟随，松手带惯性
+    private var panOffset = NSPoint.zero
+    private var panTarget = NSPoint.zero
+    private var panVelocity = NSPoint.zero
+    private var isDraggingPan = false
+    private var panAccum: CGFloat = 0
+    private var ticker: Timer?
+
+    var onActivate: ((Entry) -> Void)?
+
+    var itemCount: Int { entries.count }
+    var visibleCells: [NSView] { cells }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            // 120Hz 驱动（vsync 对齐感更好）；常数按帧率归一：60Hz 的 0.2 缓动/0.90 衰减
+            // 换算为 120Hz 的 0.1054/0.949，速度按半步施加保持惯性手感不变
+            ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                // 松手惯性：速度逐帧衰减归零（位置钳制在蜂窝覆盖区内）
+                if !isDraggingPan {
+                    panTarget = clampedPan(NSPoint(x: panTarget.x + panVelocity.x * 0.5, y: panTarget.y + panVelocity.y * 0.5))
+                    panVelocity.x *= 0.949
+                    panVelocity.y *= 0.949
+                    if abs(panVelocity.x) < 0.05 { panVelocity.x = 0 }
+                    if abs(panVelocity.y) < 0.05 { panVelocity.y = 0 }
+                }
+                // 显示位置缓动追赶目标（丝滑跟手/丝滑减速）
+                let dx = panTarget.x - panOffset.x
+                let dy = panTarget.y - panOffset.y
+                if hypot(dx, dy) > 0.5 {
+                    panOffset.x += dx * 0.1054
+                    panOffset.y += dy * 0.1054
+                    needsLayout = true
+                }
+            }
+        } else {
+            ticker?.invalidate()
+            ticker = nil
+        }
+    }
+
+    func update(entries newEntries: [Entry]) {
+        // 常用度降序填充：中心 = 最常用（PRD §5）
+        entries = newEntries.sorted {
+            UsageStore.count(for: $0.hiddenKey) > UsageStore.count(for: $1.hiddenKey)
+        }
+        cells.forEach { $0.removeFromSuperview() }
+        cells = LayoutGeometry.makeCells(entries: entries, in: self)
+        selectedIndex = entries.isEmpty ? nil : 0
+        needsLayout = true
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        layoutCells()
+    }
+
+    /// 环距（布局与平移边界共用）
+    private var ringPitch: CGFloat { GridView.Const.cellHeight * 0.78 }
+
+    /// 蜂窝内容半径：中心到最外环（平移边界依据）
+    private var contentRadius: CGFloat {
+        guard !cells.isEmpty else { return 0 }
+        let maxRing = Self.ring(of: cells.count - 1)
+        return CGFloat(maxRing) * ringPitch + GridView.Const.cellHeight / 2
+    }
+
+    /// 平移边界（M3 反馈"上下左右随意拖动不合理"）：蜂窝中心最大偏离屏心距离，
+    /// 保证拖到头时屏幕中心仍落在蜂窝覆盖区内——内容铺满一屏时基本拖不动
+    private var panLimit: CGFloat {
+        max(0, contentRadius - min(bounds.width, bounds.height) * 0.25)
+    }
+
+    private func clampedPan(_ p: NSPoint) -> NSPoint {
+        let limit = panLimit
+        let d = hypot(p.x, p.y)
+        guard d > limit, d > 0 else { return p }
+        return NSPoint(x: p.x / d * limit, y: p.y / d * limit)
+    }
+
+    private func layoutCells() {
+        guard bounds.width > 0, bounds.height > 0, !cells.isEmpty else { return }
+        let center = NSPoint(x: bounds.midX + panOffset.x, y: bounds.midY + panOffset.y)
+        let viewCenter = NSPoint(x: bounds.midX, y: bounds.midY)
+        let pitch = ringPitch
+        let falloff = pitch * 3.4   // 距屏心 3.4 环距衰减到最小尺寸
+
+        for (i, cell) in cells.enumerated() {
+            let ring = Self.ring(of: i)
+            let posInRing = i - Self.firstIndexOfRing(ring)
+            let angle: CGFloat = ring == 0 ? 0
+                : CGFloat(posInRing) * (360 / CGFloat(6 * ring)) + CGFloat(ring) * 30
+            let rad = angle * .pi / 180
+            let radius = CGFloat(ring) * pitch
+            let bx = center.x + sin(rad) * radius
+            let by = center.y - cos(rad) * radius
+            // 蜂窝效果核心（M3 反馈"永远中间最大没有变化"）：大小/透明度由到屏幕中心的
+            // 实时距离决定——平移蜂窝时图标随位置连续变大变小，而不是固定环号的静态排布
+            let dist = hypot(bx - viewCenter.x, by - viewCenter.y)
+            let scale = max(0.45, 1 - dist / falloff)
+            let w = GridView.Const.cellWidth * scale
+            let h = GridView.Const.cellHeight * scale
+            cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: GridView.Const.iconSize * scale)
+            cell.frame.origin = NSPoint(x: bx - w / 2, y: by - h / 2)
+            cell.alphaValue = max(0.45, scale)
+            cell.setLabel(hidden: scale < 0.7 && i != selectedIndex)
+            cell.setSelected(i == selectedIndex)
+        }
+    }
+
+    /// 第 i 格落在第几环：环 k 容量 6k，容量前缀和 1+6+12+…
+    private static func ring(of i: Int) -> Int {
+        if i == 0 { return 0 }
+        var remaining = i, k = 0
+        while remaining > 0 {
+            k += 1
+            remaining -= 6 * k
+        }
+        return k
+    }
+
+    private static func firstIndexOfRing(_ ring: Int) -> Int {
+        guard ring > 0 else { return 0 }   // 第 0 环是中心格本身；1..<0 是非法区间（SIGILL）
+        // 环 k 容量 6k：前缀和 Σ6j + 1（环1: 6项 → 环2从7起，环3从19起）
+        return (1..<ring).reduce(0) { $0 + 6 * $1 } + 1
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // Apple Watch 式滚动：滚轮平移整个蜂窝（触控板细腻跟随，普通鼠标滚轮一格走远些），边界内滑动
+        let k: CGFloat = event.hasPreciseScrollingDeltas ? 2.5 : 10
+        panTarget = clampedPan(NSPoint(
+            x: panTarget.x - event.scrollingDeltaX * k,
+            y: panTarget.y - event.scrollingDeltaY * k
+        ))
+        panVelocity = .zero
+    }
+
+    func moveSelection(dx: Int, dy: Int) {
+        // 方向键按"六边形邻居"移动：左右 = 环内相邻，上下 = 内外环
+        guard !entries.isEmpty, let cur = selectedIndex else { return }
+        let ring = Self.ring(of: cur)
+        var next = cur
+        if dx != 0 {
+            let count = 6 * max(1, ring)
+            let pos = cur - Self.firstIndexOfRing(ring)
+            next = Self.firstIndexOfRing(ring) + (pos + dx + count) % count
+        } else if dy != 0 {
+            let targetRing = max(0, ring + dy)
+            next = min(entries.count - 1, Self.firstIndexOfRing(targetRing))
+        }
+        selectedIndex = min(max(0, next), entries.count - 1)
+        needsLayout = true
+    }
+
+    func activateSelected() {
+        guard let idx = selectedIndex, idx < entries.count else { return }
+        onActivate?(entries[idx])
+    }
+
+    // 鼠标：点击未选中项 = 选中（对齐圆盘/搁架），再点 = 启动；拖动 = Apple Watch 式平移（带惯性）；轻点空白复位
+    private var pressEntry: Entry?
+    private var pressIndex: Int?
+    private var panStart: NSPoint?
+    private var lastPanDelta = NSPoint.zero
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        pressIndex = cells.firstIndex { NSPointInRect(p, $0.frame) }
+        pressEntry = pressIndex.map { entries[$0] }
+        panStart = p
+        panVelocity = .zero
+        isDraggingPan = false
+        panAccum = 0
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = panStart else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        let dx = p.x - start.x, dy = p.y - start.y
+        panTarget = clampedPan(NSPoint(x: panTarget.x + dx, y: panTarget.y + dy))
+        lastPanDelta = NSPoint(x: dx, y: dy)
+        panStart = p
+        // 位移超过 4pt 才算拖动（避免点击时的微小抖动误判）
+        panAccum += hypot(dx, dy)
+        if panAccum > 4 { isDraggingPan = true }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isDraggingPan {
+            // 松手惯性：最后一帧位移延续并衰减（Apple Watch 手感）
+            panVelocity = NSPoint(
+                x: max(-40, min(40, lastPanDelta.x)),
+                y: max(-40, min(40, lastPanDelta.y))
+            )
+        } else if let idx = pressIndex {
+            if idx == selectedIndex {
+                onActivate?(entries[idx])   // 已选中的再点 = 启动
+            } else {
+                selectedIndex = idx          // 未选中 = 选中
+                needsLayout = true
+            }
+        } else if pressEntry == nil {
+            panTarget = .zero   // 轻点空白复位
+            panVelocity = .zero
+        }
+        pressEntry = nil
+        pressIndex = nil
+        panStart = nil
+        isDraggingPan = false
+    }
+}
+
+// MARK: - Ring 圆盘（tech-design §8.1：同心圆环旋转、选中项放大、回车启动）
+
+final class RingView: NSView, LauncherLayout {
+
+    private var entries: [Entry] = []
+    private var cells: [GridCell] = []
+    private var focusIndex = 0
+    private var currentAngle: CGFloat = 0
+    private var targetAngle: CGFloat = 0
+    private var ticker: Timer?
+
+    var onActivate: ((Entry) -> Void)?
+
+    var itemCount: Int { entries.count }
+    var visibleCells: [NSView] { cells }
+
+    func update(entries newEntries: [Entry]) {
+        // 由内环到外环常用度递减（PRD §5）
+        entries = newEntries.sorted {
+            UsageStore.count(for: $0.hiddenKey) > UsageStore.count(for: $1.hiddenKey)
+        }
+        cells.forEach { $0.removeFromSuperview() }
+        cells = LayoutGeometry.makeCells(entries: entries, in: self)
+        focusIndex = entries.isEmpty ? 0 : 0
+        alignAngle()
+        needsLayout = true
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                self?.tick()
+            }
+        } else {
+            ticker?.invalidate()
+            ticker = nil
+        }
+    }
+
+    /// 角度以 0.2 系数追赶目标：自带减速吸附感（tech-design §8.1）
+    private func tick() {
+        guard abs(currentAngle - targetAngle) > 0.05 else { return }
+        currentAngle += (targetAngle - currentAngle) * 0.2
+        needsLayout = true
+    }
+
+    private func alignAngle() {
+        let angles = ringAngles()
+        guard focusIndex < angles.count else { return }
+        targetAngle = -angles[focusIndex]
+    }
+
+    /// 各条目相对基准角度（度）；焦点项旋转后到达正上方（-90°方向即基准 0°）
+    private func ringAngles() -> [CGFloat] {
+        let n = max(1, entries.count)
+        return (0..<n).map { CGFloat($0) * 360 / CGFloat(n) }
+    }
+
+    override func layout() {
+        super.layout()
+        layoutCells()
+    }
+
+    private func layoutCells() {
+        guard bounds.width > 0, bounds.height > 0, !cells.isEmpty else { return }
+        let center = NSPoint(x: bounds.midX, y: bounds.midY)
+        let radius = min(bounds.width, bounds.height) * 0.30
+        let angles = ringAngles()
+
+        for (i, cell) in cells.enumerated() {
+            let angle = angles[i] + currentAngle
+            let rad = (angle - 90) * .pi / 180   // 焦点项转到正上方
+            let cx = center.x + cos(rad) * radius
+            let cy = center.y + sin(rad) * radius
+            let focused = i == focusIndex
+            let scale: CGFloat = focused ? 1.45 : 1.0
+            let w = GridView.Const.cellWidth * scale
+            let h = GridView.Const.cellHeight * scale
+            cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: GridView.Const.iconSize * scale)
+            cell.frame.origin = NSPoint(x: cx - w / 2, y: cy - h / 2)
+            cell.alphaValue = focused ? 1 : 0.6
+            cell.setLabel(hidden: !focused)   // 只有选中项显示名称（放大居中，PRD §5）
+            cell.setSelected(focused)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // 滚轮 = 旋转选中（每格 = 360/n）
+        let delta = event.scrollingDeltaY
+        if abs(delta) > 1 {
+            rotateSelection(delta > 0 ? -1 : 1)
+        }
+    }
+
+    private func rotateSelection(_ delta: Int) {
+        guard !entries.isEmpty else { return }
+        focusIndex = (focusIndex + delta + entries.count) % entries.count
+        alignAngle()
+    }
+
+    func moveSelection(dx: Int, dy: Int) {
+        if dx != 0 { rotateSelection(dx) }
+        if dy != 0 { rotateSelection(dy) }
+    }
+
+    func activateSelected() {
+        guard focusIndex < entries.count else { return }
+        onActivate?(entries[focusIndex])
+    }
+
+    // 鼠标：点击格子启动，点空白收起
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if let idx = cells.firstIndex(where: { NSPointInRect(p, $0.frame) }) {
+            if idx == focusIndex {
+                onActivate?(entries[idx])
+            } else {
+                focusIndex = idx
+                alignAngle()
+            }
+        } else {
+            PanelController.shared.dismiss()
+        }
+    }
+}
+
+// MARK: - Shelf 搁架（tech-design §8.1：单行大图标横滚、聚焦项放大、搜索时强制切换）
+
+final class ShelfView: NSView, LauncherLayout {
+
+    private var entries: [Entry] = []
+    private var cells: [GridCell] = []
+    private(set) var focusIndex = 0
+    private var displayIndex: CGFloat = 0   // 连续插值位置，缓动追赶 focusIndex（丝滑滚动）
+    private var scrollAccum: CGFloat = 0
+    private var ticker: Timer?
+
+    var onActivate: ((Entry) -> Void)?
+
+    var itemCount: Int { entries.count }
+    var visibleCells: [NSView] { cells }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                guard let self, abs(displayIndex - CGFloat(focusIndex)) > 0.002 else { return }
+                displayIndex += (CGFloat(focusIndex) - displayIndex) * 0.22
+                needsLayout = true
+            }
+        } else {
+            ticker?.invalidate()
+            ticker = nil
+        }
+    }
+
+    func update(entries newEntries: [Entry]) {
+        entries = newEntries
+        cells.forEach { $0.removeFromSuperview() }
+        cells = LayoutGeometry.makeCells(entries: entries, in: self)
+        focusIndex = 0
+        displayIndex = 0
+        needsLayout = true
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        layoutCells()
+    }
+
+    private func layoutCells() {
+        guard bounds.width > 0, bounds.height > 0, !cells.isEmpty else { return }
+        let centerY = bounds.midY
+        let focusSize = GridView.Const.iconSize * 1.4
+        let pitch = focusSize + 44
+        let baseSize = GridView.Const.iconSize
+
+        for (i, cell) in cells.enumerated() {
+            // 连续距离插值：图标大小 / 透明度 / 标签随与焦点的距离平滑渐变
+            let d = CGFloat(i) - displayIndex
+            let proximity = max(0, 1 - min(abs(d), 1))
+            let iconSize = baseSize + (focusSize - baseSize) * proximity
+            let w = GridView.Const.cellWidth * (iconSize / baseSize)
+            let h = GridView.Const.cellHeight * (iconSize / baseSize)
+            cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: iconSize)
+            let x = bounds.midX + d * pitch - w / 2
+            cell.frame.origin = NSPoint(x: x, y: centerY - h / 2)
+            cell.alphaValue = 0.65 + 0.35 * proximity
+            cell.setLabel(hidden: proximity < 0.85)
+            cell.setSelected(i == focusIndex)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // 左右滚 = 移动焦点
+        let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
+        let delta = abs(dx) > abs(dy) ? dx : dy
+        scrollAccum += delta
+        let threshold = event.hasPreciseScrollingDeltas ? GridView.Const.trackpadThreshold : GridView.Const.wheelThreshold
+        if scrollAccum < -threshold {
+            scrollAccum = 0
+            moveFocus(1)
+        } else if scrollAccum > threshold {
+            scrollAccum = 0
+            moveFocus(-1)
+        }
+    }
+
+    private func moveFocus(_ delta: Int) {
+        guard !entries.isEmpty else { return }
+        focusIndex = max(0, min(entries.count - 1, focusIndex + delta))
+        needsLayout = true
+    }
+
+    func moveSelection(dx: Int, dy: Int) {
+        if dx != 0 { moveFocus(dx) }
+        if dy != 0 { moveFocus(dy) }
+    }
+
+    func activateSelected() {
+        guard focusIndex < entries.count else { return }
+        onActivate?(entries[focusIndex])
+    }
+
+    // 鼠标：点击格子启动（含切换焦点），点空白收起
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if let idx = cells.firstIndex(where: { NSPointInRect(p, $0.frame) }) {
+            if idx == focusIndex {
+                onActivate?(entries[idx])
+            } else {
+                focusIndex = idx
+                needsLayout = true
+            }
+        } else {
+            PanelController.shared.dismiss()
+        }
+    }
+}
+
+// MARK: - Sphere 星球（tech-design §8.1：斐波那契球面 + 纯 2D 透视投影，参考 Moon Launcher）
+// 图标布满可旋转球面：拖动/滚轮转动（yaw+pitch、缓动+惯性），正面大而亮、背面剔除。
+// 不引入 SceneKit——球面点旋转后投影 scale = f/(f+z)，复用 GridCell frame/alpha。
+
+final class SphereView: NSView, LauncherLayout {
+
+    private enum Const {
+        static let pitchLimit: CGFloat = 72        // 两极透视畸变，pitch 上限（度）
+        static let focusScale: CGFloat = 2.2       // f = 球半径倍数（tech-design §8.1）
+        static let minAlpha: CGFloat = 0.22        // 背面最暗
+        static let cullZ: CGFloat = -0.45          // z 低于此值（背面深处）剔除（收紧使画面更干净）
+        static let dragRadPerPt: CGFloat = 0.005   // 拖动角速度（弧度/点）
+        static let wheelRadPerDelta: CGFloat = 0.004
+        // 球面图标基准（M3 反馈：直接用网格 112pt + 正面 1.9x 放大过于巨大）
+        static let baseScale: CGFloat = 0.52       // 基准 = 网格格子的 52%（≈58pt 图标）
+        static let maxScale: CGFloat = 1.3         // 正面透视放上限（原 1.9x）
+        static let labelFrontZ: CGFloat = 0.88     // 只有足够靠前的图标显示名称
+    }
+
+    private var entries: [Entry] = []
+    private var cells: [GridCell] = []
+    private var selectedIndex: Int?
+    // 旋转状态：yaw 无界，pitch 夹在 ±pitchLimit；滚轮/拖动写目标角度，ticker 缓动 + 惯性
+    private var yaw: CGFloat = 0
+    private var pitch: CGFloat = 0
+    private var targetYaw: CGFloat = 0
+    private var targetPitch: CGFloat = 0
+    private var velYaw: CGFloat = 0
+    private var velPitch: CGFloat = 0
+    private var isDragging = false
+    private var panStart: NSPoint?
+    private var lastPanDelta = NSPoint.zero
+    private var dragAccum: CGFloat = 0
+    private var pressIndex: Int?
+    private var ticker: Timer?
+    /// 当前子视图层级顺序（深度排序，变了才重排）
+    private var zOrder: [Int] = []
+
+    var onActivate: ((Entry) -> Void)?
+
+    var itemCount: Int { entries.count }
+    var visibleCells: [NSView] { cells }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            // 120Hz 驱动；常数按帧率归一（60Hz 的 0.2 缓动/0.92 衰减 → 0.1054/0.959），
+            // 角速度按半步施加保持惯性手感不变
+            ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                // 松手惯性：角速度逐帧衰减
+                if !isDragging {
+                    targetYaw += velYaw * 0.5
+                    targetPitch = Self.clampedPitch(targetPitch + velPitch * 0.5)
+                    velYaw *= 0.959
+                    velPitch *= 0.959
+                    if abs(velYaw) < 0.00025 { velYaw = 0 }
+                    if abs(velPitch) < 0.00025 { velPitch = 0 }
+                }
+                // 角度缓动追赶（丝滑感）
+                let dy = targetYaw - yaw, dp = targetPitch - pitch
+                if abs(dy) > 0.0004 || abs(dp) > 0.0004 {
+                    yaw += dy * 0.1054
+                    pitch += dp * 0.1054
+                    needsLayout = true
+                }
+            }
+        } else {
+            ticker?.invalidate()
+            ticker = nil
+        }
+    }
+
+    func update(entries newEntries: [Entry]) {
+        // 常用度降序分配点位：最常用落在初始正面（PRD §5）
+        entries = newEntries.sorted {
+            UsageStore.count(for: $0.hiddenKey) > UsageStore.count(for: $1.hiddenKey)
+        }
+        cells.forEach { $0.removeFromSuperview() }
+        cells = LayoutGeometry.makeCells(entries: entries, in: self)
+        selectedIndex = entries.isEmpty ? nil : 0
+        zOrder = []
+        needsLayout = true
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        layoutCells()
+    }
+
+    private static func clampedPitch(_ degrees: CGFloat) -> CGFloat {
+        max(-Const.pitchLimit, min(Const.pitchLimit, degrees))
+    }
+
+    /// 斐波那契球面均匀布点（黄金角 137.5°）：两极不堆叠、整体均匀（tech-design §8.1）
+    private func spherePoint(for index: Int) -> (x: CGFloat, y: CGFloat, z: CGFloat) {
+        let n = max(1, entries.count)
+        let k = (CGFloat(index) + 0.5) / CGFloat(n)
+        let phi = acos(1 - 2 * k)                    // 极角 [0, π]
+        let theta = CGFloat(index) * 2.399963229728653   // 黄金角（弧度）
+        let sinPhi = sin(phi)
+        return (sinPhi * cos(theta), sinPhi * sin(theta), cos(phi))
+    }
+
+    private func layoutCells() {
+        guard bounds.width > 0, bounds.height > 0, !cells.isEmpty else { return }
+        let radius = min(bounds.width, bounds.height) * 0.33
+        let f = radius * Const.focusScale
+        let cx = bounds.midX, cy = bounds.midY
+        let yawRad = yaw * .pi / 180
+        let pitchRad = pitch * .pi / 180
+        let cyaw = cos(yawRad), syaw = sin(yawRad)
+        let cpitch = cos(pitchRad), spitch = sin(pitchRad)
+        let baseW = GridView.Const.cellWidth * Const.baseScale
+        let baseH = GridView.Const.cellHeight * Const.baseScale
+        let baseIcon = GridView.Const.iconSize * Const.baseScale
+
+        var depths: [(index: Int, z: CGFloat)] = []
+        depths.reserveCapacity(cells.count)
+
+        for (i, cell) in cells.enumerated() {
+            let p = spherePoint(for: i)
+            // 先绕竖直轴 yaw，再绕水平轴 pitch（tech-design §8.1 旋转模型）
+            let x1 = p.x * cyaw + p.z * syaw
+            let z1 = -p.x * syaw + p.z * cyaw
+            let y2 = p.y * cpitch - z1 * spitch
+            let z2 = p.y * spitch + z1 * cpitch   // 正面 = +1
+
+            // 背面深处剔除
+            guard z2 > Const.cullZ else {
+                cell.isHidden = true
+                continue
+            }
+            cell.isHidden = false
+
+            // 透视投影：scale = f / (f + z·radius)，正面 z2>0 时 scale > 1
+            let zDepth = -z2 * radius
+            let scale = max(0.35, min(Const.maxScale, f / max(f * 0.4, f + zDepth)))
+            let w = baseW * scale
+            let h = baseH * scale
+            cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: baseIcon * scale)
+            cell.frame.origin = NSPoint(x: cx + x1 * radius * scale - w / 2, y: cy - y2 * radius * scale - h / 2)
+
+            // 深度视觉：alpha 随 z 平滑渐变（平滑步 s 曲线，中带过渡更自然）
+            let t = max(0, min(1, (z2 - Const.cullZ) / (1 - Const.cullZ)))
+            let s = t * t * (3 - 2 * t)   // smoothstep
+            cell.alphaValue = Const.minAlpha + (1 - Const.minAlpha) * s
+            cell.setLabel(hidden: z2 < Const.labelFrontZ && i != selectedIndex)
+            cell.setSelected(i == selectedIndex)
+            depths.append((i, z2))
+        }
+
+        // 深度排序决定遮挡层级（z 小 = 远 = 先加，被近处盖住）。
+        // 滞回防抖：只在前 6 名顺序变化时才重排子视图（旋转中逐帧重排会闪跳）
+        let order = depths.sorted { $0.z < $1.z }.map { $0.index }
+        if order.suffix(6) != Array(zOrder.suffix(6)) {
+            zOrder = order
+            for i in order { addSubview(cells[i]) }   // addSubview 重追加 = 调整层级
+        }
+
+        // 正面最前 = 选中项（键盘旋转时焦点自然落在转过来的图标上）
+        if let front = depths.max(by: { $0.z < $1.z }) {
+            selectedIndex = front.index
+        }
+    }
+
+    /// 搜索命中：把第 index 个条目转到正面（tech-design §8.1 招牌交互，Panel 搜索时调用）
+    func focus(index: Int) {
+        guard index >= 0, index < entries.count else { return }
+        let p = spherePoint(for: index)
+        // 逆解旋转角：yaw 归零水平分量、pitch 归零垂直分量，使该点转到 (0, 0, +1)
+        let z1 = hypot(p.x, p.z)
+        var target = atan2(-p.x, p.z) * 180 / .pi
+        // 取离当前 yaw 最近的等价角，避免绕远路转一整圈
+        target += 360 * round((yaw - target) / 360)
+        targetYaw = target
+        targetPitch = Self.clampedPitch(atan2(p.y, max(0.0001, z1)) * 180 / .pi)
+        velYaw = 0
+        velPitch = 0
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // 滚轮转动球体（水平=yaw、垂直=pitch；pitch 有两极限制）
+        let k = Const.wheelRadPerDelta
+        targetYaw -= event.scrollingDeltaX * k * 180 / .pi
+        targetPitch = Self.clampedPitch(targetPitch - event.scrollingDeltaY * k * 180 / .pi)
+        velYaw = 0
+        velPitch = 0
+    }
+
+    func moveSelection(dx: Int, dy: Int) {
+        // 方向键 = 转动球体（转过来的图标自动成为选中项，见 layoutCells 的正面归属）
+        targetYaw += CGFloat(dx) * 22
+        targetPitch = Self.clampedPitch(targetPitch - CGFloat(dy) * 16)
+    }
+
+    func activateSelected() {
+        guard let idx = selectedIndex, idx < entries.count else { return }
+        onActivate?(entries[idx])
+    }
+
+    // 鼠标：拖动转动球体（带惯性）；点击未选中 = 选中、再点 = 启动；空白收起由 Panel 处理
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        pressIndex = cells.firstIndex { !$0.isHidden && NSPointInRect(p, $0.frame) }
+        panStart = p
+        isDragging = false
+        dragAccum = 0
+        velYaw = 0
+        velPitch = 0
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = panStart else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        let dx = p.x - start.x, dy = p.y - start.y
+        // 拖动 = 抓住球面转动：手指向右 → 正面图标向右移动
+        targetYaw += dx * Const.dragRadPerPt * 180 / .pi
+        targetPitch = Self.clampedPitch(targetPitch - dy * Const.dragRadPerPt * 180 / .pi)
+        lastPanDelta = NSPoint(x: dx, y: dy)
+        panStart = p
+        dragAccum += hypot(dx, dy)
+        if dragAccum > 4 { isDragging = true }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isDragging {
+            // 松手惯性：末帧角速度延续并衰减（对齐蜂窝的 Apple Watch 手感）
+            velYaw = max(-0.06, min(0.06, lastPanDelta.x * Const.dragRadPerPt))
+            velPitch = max(-0.06, min(0.06, -lastPanDelta.y * Const.dragRadPerPt))
+        } else if let idx = pressIndex {
+            if idx == selectedIndex {
+                onActivate?(entries[idx])   // 已选中的再点 = 启动
+            } else {
+                selectedIndex = idx          // 未选中 = 选中并把球面转到正面
+                focus(index: idx)
+            }
+        }
+        pressIndex = nil
+        panStart = nil
+        isDragging = false
     }
 }

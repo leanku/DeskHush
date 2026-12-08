@@ -1,9 +1,10 @@
 import AppKit
 import CoreImage
 
-/// 启动台全屏视图（launcher 态）：毛玻璃 + 搜索框 + 应用/桌面文件网格，叠在收拢态壁纸层之上。
+/// 启动台全屏视图（launcher 态）：毛玻璃 + 搜索框 + 排列布局，叠在收拢态壁纸层之上。
 /// 呼出时若桌面未收拢则先自动收拢；收起后回到收拢态（不是还原桌面）。
 /// 点击空白处 / Esc 收起；方向键移动选中，回车启动。
+/// M3：布局按设置切换（Grid/Honeycomb/Ring/Shelf）、过渡效果、文件夹展开面板（tech-design §8）。
 final class PanelController: NSObject, NSTextFieldDelegate {
 
     static let shared = PanelController()
@@ -15,23 +16,34 @@ final class PanelController: NSObject, NSTextFieldDelegate {
     private var blurObserver: NSObjectProtocol?
     private var settingsObserver: NSObjectProtocol?
     private var searchField: NSTextField?
-    private var grid: GridView?
+    private var layoutView: LauncherLayout?
+    private var primaryContainer: NSView?
+    private var layoutFrame = NSRect.zero
+    private var folderOverlay: FolderOverlayView?
     private var backdrop: LauncherBackdropView?
     private var query = ""
+    /// 当前生效的过渡效果（设置切换时对比，变了就即时重放——否则切换后看不出变化，M3 反馈）
+    private var lastEffect: TransitionOption?
 
     override init() {
         super.init()
-        // 设置变更 → 外观即时生效（重排网格 + 背景重新渲染）
+        // 设置变更 → 外观即时生效（排列模式切换重建布局 + 背景重渲染）
         settingsObserver = NotificationCenter.default.addObserver(
             forName: SettingsCenter.changedNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self, self.isVisible else { return }
-            self.grid?.needsLayout = true
+            self.replaceLayoutIfNeeded()
             self.reloadGrid()
+            // 过渡效果切换：立即重放入场动画，切换即所见（M3 反馈"看不出效果变化"）
+            let effect = SettingsCenter.shared.schema.transitionEffect
+            if effect != self.lastEffect, let container = self.primaryContainer, let layout = self.layoutView {
+                self.lastEffect = effect
+                TransitionEffects.show(effect, container: container, cells: layout.visibleCells)
+            }
         }
     }
 
-    private enum Const {
+    enum Const {
         static let fadeIn: TimeInterval = 0.18
         static let fadeOut: TimeInterval = 0.15
         static let escKeyCode: UInt16 = 53
@@ -40,16 +52,22 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         static let downKeyCode: UInt16 = 125
         static let upKeyCode: UInt16 = 126
         static let searchWidth: CGFloat = 240
+        static let gridTopOffset: CGFloat = 86
+        static let folderPanelSize = NSSize(width: 620, height: 420)
     }
 
     /// 覆盖窗数量（自检用）
     var panelCount: Int { panels.count }
-    /// 网格条目数（自检用）
-    var itemCount: Int { grid?.itemCount ?? 0 }
-    /// 网格视图宽度（自检用：>0 才说明真的铺开了）
-    var gridWidth: CGFloat { grid?.bounds.width ?? 0 }
+    /// 布局条目数（自检用）
+    var itemCount: Int { layoutView?.itemCount ?? 0 }
+    /// 布局视图宽度（自检用：>0 才说明真的铺开了）
+    var gridWidth: CGFloat { layoutView?.bounds.width ?? 0 }
     /// 分页数（自检用）
-    var gridPageCount: Int { grid?.pageCount ?? 0 }
+    var gridPageCount: Int { layoutView?.pageCount ?? 0 }
+    /// 当前布局类型（自检用）
+    var currentLayoutName: String { String(describing: type(of: layoutView)) }
+    /// 文件夹面板是否打开（自检用）
+    var isFolderOverlayShown: Bool { folderOverlay != nil }
 
     func toggleHush() {
         isVisible ? dismiss() : hushDown()
@@ -87,6 +105,14 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         // 索引：先用缓存即时显示，再异步重扫刷新
         reloadGrid()
         AppIndex.load { [weak self] in self?.reloadGrid() }
+
+        // 过渡效果（tech-design §8.2）：整层 alpha 淡入之外的效果层
+        if let container = primaryContainer, let layout = layoutView {
+            let effect = SettingsCenter.shared.schema.transitionEffect
+            lastEffect = effect
+            TransitionEffects.show(effect, container: container, cells: layout.visibleCells)
+        }
+
         // 搜索框聚焦（等面板成为 key window）
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             self?.searchField?.window?.makeFirstResponder(self?.searchField)
@@ -98,13 +124,23 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         guard isVisible else { return }
         isVisible = false
         removeMonitors()
+        UsageStore.flush()   // 常用度统计落盘（tech-design §8.4：不阻塞退出路径）
 
         let closing = panels
+        let container = primaryContainer
+        let cells = layoutView?.visibleCells ?? []
+        let effect = SettingsCenter.shared.schema.transitionEffect
         panels = []
+        primaryContainer = nil
+        layoutView = nil
+        folderOverlay = nil
         searchField = nil
-        grid = nil
         backdrop = nil
         query = ""
+        // 过渡退场（Blinds 上滑 / Hush 收缩；Veil/Zoom 由整层 alpha 淡出承担）
+        if let container {
+            TransitionEffects.hide(effect, container: container, cells: cells)
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = Const.fadeOut
             closing.forEach { $0.animator().alphaValue = 0 }
@@ -132,12 +168,14 @@ final class PanelController: NSObject, NSTextFieldDelegate {
     // MARK: - 私有实现
 
     private func installMonitors() {
-        // Esc：先清搜索词再收起；方向键移动选中项
+        // Esc：先关文件夹面板 → 清搜索词 → 收起；方向键移动选中项
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isVisible else { return event }
             switch event.keyCode {
             case Const.escKeyCode:
-                if let field = self.searchField, !field.stringValue.isEmpty {
+                if self.folderOverlay != nil {
+                    self.closeFolderOverlay()
+                } else if let field = self.searchField, !field.stringValue.isEmpty {
                     field.stringValue = ""
                     self.query = ""
                     self.reloadGrid()
@@ -146,13 +184,13 @@ final class PanelController: NSObject, NSTextFieldDelegate {
                 }
                 return nil
             case Const.leftKeyCode:
-                self.grid?.moveSelection(dx: -1, dy: 0); return nil
+                self.layoutView?.moveSelection(dx: -1, dy: 0); return nil
             case Const.rightKeyCode:
-                self.grid?.moveSelection(dx: 1, dy: 0); return nil
+                self.layoutView?.moveSelection(dx: 1, dy: 0); return nil
             case Const.upKeyCode:
-                self.grid?.moveSelection(dx: 0, dy: -1); return nil
+                self.layoutView?.moveSelection(dx: 0, dy: -1); return nil
             case Const.downKeyCode:
-                self.grid?.moveSelection(dx: 0, dy: 1); return nil
+                self.layoutView?.moveSelection(dx: 0, dy: 1); return nil
             default:
                 return event
             }
@@ -174,16 +212,101 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         blurObserver = nil
     }
 
-    /// 用「显示模式 + 隐藏列表 + 当前搜索词」过滤索引并刷新网格
-    private func reloadGrid() {
+    /// 「显示模式 + 隐藏列表 + 当前搜索词」过滤后的条目（reloadGrid 与布局切换共用）
+    private func currentEntries() -> [Entry] {
         let hidden = Set(SettingsCenter.shared.hiddenKeys)
         let visible = AppIndex.entries
             .filter { !hidden.contains($0.hiddenKey) }
         let modeFiltered = SettingsCenter.shared.filter(entries: visible)
-        let filtered = query.isEmpty ? modeFiltered : SearchEngine.filter(modeFiltered, query: query)
-        grid?.update(entries: filtered)
-        grid?.needsLayout = true
-        self.backdrop?.refresh()
+        return query.isEmpty ? modeFiltered : SearchEngine.filter(modeFiltered, query: query)
+    }
+
+    private func reloadGrid() {
+        replaceLayoutIfNeeded()
+        let entries = currentEntries()
+        layoutView?.update(entries: entries)
+        layoutView?.needsLayout = true
+        // 星球布局搜索时保持：球体把最佳匹配转到正面（tech-design §8.1 招牌交互）
+        if !query.isEmpty, let sphere = layoutView as? SphereView, !entries.isEmpty {
+            sphere.focus(index: 0)
+        }
+        backdrop?.refresh()
+    }
+
+    // MARK: 布局工厂与切换（tech-design §8.1）
+
+    /// 需要时重建布局（tech-design §8.1）：
+    /// 搜索中 → 网格/蜂窝/圆盘切搁架（星球保持并聚焦最佳匹配）；非搜索 → 与设置一致
+    private func replaceLayoutIfNeeded() {
+        let schema = SettingsCenter.shared.schema
+        if !query.isEmpty {
+            if currentLayoutMode != .shelf && currentLayoutMode != .sphere {
+                replaceLayout(.shelf)
+            }
+            return
+        }
+        if currentLayoutMode != schema.layoutMode {
+            replaceLayout(schema.layoutMode)
+        }
+    }
+
+    /// 当前布局对应的设置项（判断设置变更是否需要重建）
+    private var currentLayoutMode: LayoutModeOption = .grid
+
+    private func replaceLayout(_ mode: LayoutModeOption) {
+        guard let container = primaryContainer else { return }
+        currentLayoutMode = mode
+        layoutView?.removeFromSuperview()
+        let view = Self.makeLayout(mode, frame: layoutFrame)
+        container.addSubview(view)
+        layoutView = view
+        view.update(entries: currentEntries())
+    }
+
+    private static func makeLayout(_ mode: LayoutModeOption, frame: NSRect) -> LauncherLayout {
+        // 回调统一挂到 PanelController 单例（单例常驻，无需弱捕获）
+        func wire(_ view: LauncherLayout) {
+            view.onActivate = { entry in
+                PanelController.shared.activate(entry: entry)
+            }
+            if let grid = view as? GridView {
+                grid.onOrderChanged = {
+                    AppIndex.recompose()   // 排序写盘后即时重组，不等下次呼出重扫
+                    PanelController.shared.reloadGridPublic()
+                }
+                grid.onMerge = { dragged, target in
+                    PanelController.shared.merge(dragged, into: target)
+                }
+                grid.onDraggedOutside = { entry in
+                    PanelController.shared.removeFromFolder(entry)
+                }
+            }
+        }
+        let view: LauncherLayout
+        switch mode {
+        case .grid:
+            let grid = GridView(frame: frame)
+            wire(grid)
+            view = grid
+        case .honeycomb:
+            let honey = HoneycombView(frame: frame)
+            wire(honey)
+            view = honey
+        case .ring:
+            let ring = RingView(frame: frame)
+            wire(ring)
+            view = ring
+        case .shelf:
+            let shelf = ShelfView(frame: frame)
+            wire(shelf)
+            view = shelf
+        case .sphere:
+            let sphere = SphereView(frame: frame)
+            wire(sphere)
+            view = sphere
+        }
+        view.autoresizingMask = [.width, .height]
+        return view
     }
 
     private static func screenContainingMouse() -> NSScreen? {
@@ -194,6 +317,8 @@ final class PanelController: NSObject, NSTextFieldDelegate {
     private func makeLauncherLayer(for screen: NSScreen) -> NSView {
         let container = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
         container.autoresizingMask = [.width, .height]
+        container.wantsLayer = true
+        primaryContainer = container
 
         // 背景：壁纸快照 + 大半径高斯模糊（对齐原生 Launchpad 观感，tech-design 视觉规格）
         let backdrop = LauncherBackdropView(frame: NSRect(origin: .zero, size: screen.frame.size))
@@ -215,13 +340,13 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         field.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(field)
 
-        // 分页网格（占满搜索框以下区域；页点画在网格底部，程序坞在面板层之上保持清晰）
-        let grid = GridView(frame: NSRect(x: 0, y: 86, width: screen.frame.width, height: screen.frame.height - 86))
-        grid.autoresizingMask = [.width, .height]
-        grid.onActivate = { [weak self] entry in self?.activate(entry: entry) }
-        container.addSubview(grid)
-        self.grid = grid
-        self.searchField = field
+        // 排列布局（占满搜索框以下区域；页点画在网格底部，程序坞在面板层之上保持清晰）
+        layoutFrame = NSRect(x: 0, y: Const.gridTopOffset, width: screen.frame.width, height: screen.frame.height - Const.gridTopOffset)
+        currentLayoutMode = SettingsCenter.shared.schema.layoutMode
+        let view = Self.makeLayout(currentLayoutMode, frame: layoutFrame)
+        container.addSubview(view)
+        layoutView = view
+        searchField = field
 
         NSLayoutConstraint.activate([
             field.topAnchor.constraint(equalTo: container.topAnchor, constant: 24),
@@ -239,14 +364,66 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         reloadGrid()
     }
 
-    @objc private func activateSelected() {
-        grid?.activateSelected()
+    /// 文件夹重命名结束（PRD §4.1：展开面板点标题编辑）
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, field !== searchField,
+              let overlay = folderOverlay else { return }
+        overlay.finishTitleEditing()
+        reloadGrid()
     }
 
-    /// 点击图标 / 回车启动：打开后启动台收起（回到 tidy 态）
+    @objc private func activateSelected() {
+        layoutView?.activateSelected()
+    }
+
+    /// 点击图标 / 回车：文件夹展开面板，其余启动（启动后回 tidy 态）
     private func activate(entry: Entry) {
+        if entry.kind == .folder {
+            showFolderOverlay(entry)
+            return
+        }
+        UsageStore.increment(key: entry.hiddenKey)
         NSWorkspace.shared.open(entry.path)
         dismiss()
+    }
+
+    // MARK: 文件夹展开面板（tech-design §8.3）
+
+    private func showFolderOverlay(_ folder: Entry) {
+        guard folderOverlay == nil, folder.folderID != nil,
+              let contentView = primaryContainer?.superview else { return }
+        let overlay = FolderOverlayView(folderEntry: folder, frame: contentView.bounds)
+        overlay.autoresizingMask = [.width, .height]
+        overlay.onOutsideClick = { [weak self] in self?.closeFolderOverlay() }
+        contentView.addSubview(overlay)
+        folderOverlay = overlay
+    }
+
+    private func closeFolderOverlay() {
+        folderOverlay?.removeFromSuperview()
+        folderOverlay = nil
+    }
+
+    /// 拖拽建组/入夹（Grid 回调；PRD §4.1）
+    func merge(_ dragged: Entry, into target: Entry) {
+        if target.kind == .folder, let id = target.folderID {
+            FolderStore.add(entry: dragged, to: id)
+        } else if dragged.kind == .folder, let id = dragged.folderID {
+            // 拖文件夹到普通图标 = 把图标收进文件夹
+            FolderStore.add(entry: target, to: id)
+        } else {
+            _ = FolderStore.create(name: target.name, members: [dragged, target])
+        }
+        AppIndex.recompose()
+        reloadGrid()
+    }
+
+    /// 文件夹面板内把成员拖出（PRD §4.1：拖出即移出，文件夹变空自动解散）
+    func removeFromFolder(_ entry: Entry) {
+        guard let overlay = folderOverlay, let id = overlay.folderEntry.folderID else { return }
+        FolderStore.remove(memberKey: entry.hiddenKey, from: id)
+        closeFolderOverlay()
+        reloadGrid()
     }
 
     private static func makePanel(for screen: NSScreen) -> NSPanel {
@@ -283,6 +460,127 @@ final class VeilView: NSVisualEffectView {
     }
 }
 
+/// 文件夹展开面板（PRD §4.1）：全屏透明点击层 + 居中毛玻璃小面板。
+/// 标题可点击重命名；成员用内嵌 GridView（复用分页/拖拽/右键全部行为）。
+final class FolderOverlayView: NSView {
+
+    let folderEntry: Entry
+    var onOutsideClick: (() -> Void)?
+
+    private let panel = NSVisualEffectView(frame: .zero)
+    private var membersGrid: GridView?
+    private let titleLabel = NSTextField(labelWithString: "")
+
+    init(folderEntry: Entry, frame: NSRect) {
+        self.folderEntry = folderEntry
+        super.init(frame: frame)
+        wantsLayer = true
+
+        // 全屏点击层（点外部收起）
+        let catcher = ClickCatcherView(frame: bounds)
+        catcher.autoresizingMask = [.width, .height]
+        catcher.onTap = { [weak self] in self?.onOutsideClick?() }
+        addSubview(catcher)
+
+        // 居中毛玻璃面板
+        let size = PanelController.Const.folderPanelSize
+        panel.frame = NSRect(
+            x: (frame.width - size.width) / 2,
+            y: (frame.height - size.height) / 2,
+            width: size.width, height: size.height
+        )
+        panel.material = .popover
+        panel.blendingMode = .withinWindow
+        panel.state = .active
+        panel.wantsLayer = true
+        panel.layer?.cornerRadius = 20
+        panel.autoresizingMask = []
+        addSubview(panel)
+
+        // 标题（点击进入编辑态重命名）
+        titleLabel.stringValue = folderEntry.name
+        titleLabel.font = .systemFont(ofSize: 17, weight: .medium)
+        titleLabel.alignment = .center
+        titleLabel.isEditable = false
+        titleLabel.isBezeled = false
+        titleLabel.isBordered = false
+        titleLabel.drawsBackground = false
+        titleLabel.focusRingType = .none
+        titleLabel.delegate = PanelController.shared
+        titleLabel.frame = NSRect(x: 0, y: size.height - 52, width: size.width, height: 28)
+        titleLabel.autoresizingMask = [.width]
+        panel.addSubview(titleLabel)
+
+        // 成员网格：内嵌 GridView 复用分页/拖拽/右键
+        let hidden = Set(SettingsCenter.shared.hiddenKeys)
+        let members = (FolderStore.folders[folderEntry.folderID ?? ""]?.memberKeys ?? [])
+            .compactMap { key in AppIndex.rawEntries.first { $0.hiddenKey == key } }
+            .filter { !hidden.contains($0.hiddenKey) }
+        let grid = GridView(frame: NSRect(x: 0, y: 0, width: size.width, height: size.height - 52))
+        grid.autoresizingMask = [.width, .height]
+        grid.onActivate = { entry in
+            // 文件夹里不会再有文件夹（一层嵌套），直接启动
+            UsageStore.increment(key: entry.hiddenKey)
+            NSWorkspace.shared.open(entry.path)
+            PanelController.shared.dismiss()
+        }
+        grid.onOrderChanged = { [weak self] in
+            // 成员排序写回文件夹定义（entryOrder 里交换 folder 成员 key）
+            self?.syncMemberOrder()
+        }
+        grid.onDraggedOutside = { entry in
+            PanelController.shared.removeFromFolder(entry)
+        }
+        grid.update(entries: members)
+        panel.addSubview(grid)
+        membersGrid = grid
+    }
+
+    required init?(coder: NSCoder) { fatalError("不支持从 nib 创建") }
+
+    /// 成员面板内排序 → 写回 FolderStore.memberKeys（保持文件夹数据自洽）
+    private func syncMemberOrder() {
+        guard let id = folderEntry.folderID, var folder = FolderStore.folders[id],
+              let grid = membersGrid else { return }
+        folder.memberKeys = grid.entries.map { $0.hiddenKey }
+        FolderStore.folders[id] = folder
+        PanelController.shared.reloadGridPublic()
+    }
+
+    /// 重命名保存并退出编辑态（Panel.controlTextDidEndEditing 调用）
+    func finishTitleEditing() {
+        titleLabel.isEditable = false
+        titleLabel.isSelectable = false
+        let name = titleLabel.stringValue
+        if let id = folderEntry.folderID {
+            FolderStore.rename(id: id, name: name)
+            titleLabel.stringValue = FolderStore.folders[id]?.name ?? name
+        }
+        window?.makeFirstResponder(self)
+    }
+
+    /// 标题点击 → 进入编辑态（PRD §4.1：点标题重命名）
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if NSPointInRect(p, convert(titleLabel.frame, from: titleLabel.superview)) {
+            beginTitleEditing()
+        }
+    }
+
+    private func beginTitleEditing() {
+        titleLabel.isEditable = true
+        titleLabel.isSelectable = true
+        window?.makeFirstResponder(titleLabel)
+        titleLabel.selectText(nil)
+    }
+}
+
+/// 全屏点击层：点面板外收起文件夹
+private final class ClickCatcherView: NSView {
+    var onTap: (() -> Void)?
+    override func mouseDown(with event: NSEvent) { onTap?() }
+}
+
 /// 启动台背景：壁纸快照 → 降采样 → 大半径高斯模糊 → 轻压暗（对齐原生 Launchpad「模糊壁纸」观感）。
 /// 模糊档位与压暗深度来自设置（PRD §7.3），设置变更即时重渲染。图片未就绪时底下有 VeilView 兜底。
 final class LauncherBackdropView: NSView {
@@ -290,28 +588,55 @@ final class LauncherBackdropView: NSView {
     private var pressPoint: NSPoint?
     private var didDrag = false
     private var lastSource: CGImage?
+    private var blurredCache: CGImage?
+    private var blurredCacheKey: (source: CGImage, radius: Double, dim: Double)?
+    private var isRendering = false
 
     /// 主线程调用
     func load(for screen: NSScreen) {
         wantsLayer = true
         layer?.backgroundColor = NSColor(white: 0.05, alpha: 1).cgColor
+        // 先显示最近一次壁纸缓存（毫秒级），消除呼出黑屏等待；截图刷新后自动替换
+        if let cached = WallpaperProvider.cachedImage(for: screen) {
+            lastSource = cached
+            renderBlurred(cached)
+        }
         WallpaperProvider.image(for: screen) { [weak self] img in
-            guard let self, self.window != nil else { return }
+            guard let self, self.window != nil, let img else { return }
             self.lastSource = img
-            self.display(blurred: img)
+            self.renderBlurred(img)
         }
     }
 
     /// 设置变更后重渲染（用最近一次壁纸快照）
     func refresh() {
-        display(blurred: lastSource)
+        if let lastSource { renderBlurred(lastSource) }
     }
 
-    private func display(blurred image: CGImage?) {
-        guard let image else { return }
+    /// 模糊在后台线程渲染（主线程只贴图）：呼出瞬间不再阻塞主线程（M3 反馈"打开不流畅"）
+    private func renderBlurred(_ image: CGImage) {
         let s = SettingsCenter.shared.schema
-        guard let blurred = Self.gaussianBlurred(image, radius: s.backgroundBlur.radius, dim: s.backgroundDim) else { return }
-        layer?.contents = blurred
+        if let cached = blurredCache, let key = blurredCacheKey,
+           key.source == image, key.radius == s.backgroundBlur.radius, key.dim == s.backgroundDim {
+            applyBlurred(cached)
+            return
+        }
+        guard !isRendering else { return }
+        isRendering = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let out = Self.gaussianBlurred(image, radius: s.backgroundBlur.radius, dim: s.backgroundDim)
+            DispatchQueue.main.async {
+                self.isRendering = false
+                guard let out else { return }
+                self.blurredCache = out
+                self.blurredCacheKey = (image, s.backgroundBlur.radius, s.backgroundDim)
+                self.applyBlurred(out)
+            }
+        }
+    }
+
+    private func applyBlurred(_ image: CGImage) {
+        layer?.contents = image
         layer?.contentsGravity = .resizeAspectFill
         if let scale = window?.screen?.backingScaleFactor {
             layer?.contentsScale = scale
@@ -321,6 +646,9 @@ final class LauncherBackdropView: NSView {
 
     /// 先缩小到 ~640px 宽再模糊：小图小半径 ≈ 原图大半径，毫秒级完成；
     /// clampedToExtent 防模糊后边缘发虚；最后按设置叠黑压暗保证文字可读。
+    /// CIContext 复用单例（创建成本高，M3 反馈呼出卡顿的帮凶之一）。
+    private static let ciContext = CIContext()
+
     private static func gaussianBlurred(_ image: CGImage, radius: Double, dim: Double) -> CGImage? {
         let targetW = 640
         let scaleX = Double(targetW) / Double(image.width)
@@ -332,8 +660,7 @@ final class LauncherBackdropView: NSView {
         filter.setValue(radius, forKey: kCIInputRadiusKey)
         guard let output = filter.outputImage?.cropped(to: extent) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let ciCtx = CIContext()
-        guard let rendered = ciCtx.createCGImage(output, from: extent) else { return nil }
+        guard let rendered = Self.ciContext.createCGImage(output, from: extent) else { return nil }
         let w = rendered.width, h = rendered.height
         guard let g = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: colorSpace,

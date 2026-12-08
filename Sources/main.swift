@@ -104,7 +104,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch lang {
         case .zhHans: isEnglish = false
         case .en: isEnglish = true
-        case .system: isEnglish = Bundle.main.preferredLocalizations.first == "en"
+        case .system:
+            // 注意：swiftc 直编产物没有 .lproj 本地化资源，Bundle.preferredLocalizations
+            // 恒返回 ["en"]（M3 实测菜单栏英文的根因）。改用系统首选语言判定。
+            let preferred = Locale.preferredLanguages.first ?? "en"
+            isEnglish = !preferred.lowercased().hasPrefix("zh")
         }
         let tidyHotkey = SettingsCenter.displayName(
             keyCode: SettingsCenter.shared.schema.tidyKeyCode,

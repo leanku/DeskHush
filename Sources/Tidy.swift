@@ -6,18 +6,48 @@ import ScreenCaptureKit
 // 红线：绝不主动申请录屏权限（CGPreflightScreenCaptureAccess 只探测、不弹窗）。
 enum WallpaperProvider {
 
+    /// 最近一次成功取到的壁纸原图（按显示器缓存）。
+    /// 启动台呼出先显示缓存再后台刷新——SCShareableContent 首查要 1~3 秒，
+    /// 没有缓存时呼出只能看到暗色底（M3 实测"黑屏几秒"的根因）。
+    private static var originalCache: [CGDirectDisplayID: CGImage] = [:]
+
+    /// 主线程调用；毫秒级返回（可能为 nil：首次尚未截取成功过）
+    static func cachedImage(for screen: NSScreen) -> CGImage? {
+        originalCache[displayID(of: screen)]
+    }
+
     /// 取某屏壁纸画面，主线程回调。三级依次尝试：截壁纸层 → 壁纸文件 → nil（调用方纯色兜底）。
-    static func image(for screen: NSScreen, completion: @escaping (CGImage?) -> Void) {
+    /// fastReveal：截屏与文件双路并发，谁先就绪先显示谁——黑屏时间 = min(两路)，而非串行相加（M3 反馈）。
+    /// completionQueue：nil = 调用方线程直接回调（默认 .main；壁纸层用 nil 让就绪信号绕开主队列）
+    static func image(for screen: NSScreen, fastReveal: Bool = false, completionQueue: DispatchQueue? = .main, completion: @escaping (CGImage?) -> Void) {
+        let did = displayID(of: screen)
+        func deliver(_ img: CGImage?) {
+            if let img { originalCache[did] = img }
+            if let completionQueue {
+                completionQueue.async { completion(img) }
+            } else {
+                completion(img)
+            }
+        }
+        if fastReveal {
+            if CGPreflightScreenCaptureAccess() {
+                captureWallpaperLayer(for: screen) { img in
+                    if let img { deliver(img) }   // 像素级精修（含动态壁纸当前帧）
+                }
+            }
+            fromFileAsync(screen: screen, completion: deliver)   // 文件失败 → nil → 调用方纯色兜底
+            return
+        }
         if CGPreflightScreenCaptureAccess() {
             captureWallpaperLayer(for: screen) { img in
                 if let img {
-                    DispatchQueue.main.async { completion(img) }
+                    deliver(img)
                 } else {
-                    fromFileAsync(screen: screen, completion: completion)
+                    fromFileAsync(screen: screen, completion: deliver)
                 }
             }
         } else {
-            fromFileAsync(screen: screen, completion: completion)
+            fromFileAsync(screen: screen, completion: deliver)
         }
     }
 
@@ -63,8 +93,20 @@ enum WallpaperProvider {
         }
     }
 
-    /// 各帧平均亮度缓存（动态壁纸 heic 解码较慢，按 URL 记一次；仅后台队列访问）
-    private static var luminanceCache: [URL: [Double]] = [:]
+    /// 各帧平均亮度缓存（内存 + UserDefaults 持久化：二次启动免重扫，首启也已用 64px 缩略图提速）
+    private static var luminanceCache: [URL: [Double]] = {
+        let saved = UserDefaults.standard.dictionary(forKey: "wallpaperLuminance.v1") as? [String: [Double]] ?? [:]
+        var map: [URL: [Double]] = [:]
+        for (key, values) in saved {
+            if let url = URL(string: key) { map[url] = values }
+        }
+        return map
+    }()
+
+    private static func persistLuminanceCache() {
+        let saved = Dictionary(uniqueKeysWithValues: luminanceCache.map { ($0.key.absoluteString, $0.value) })
+        UserDefaults.standard.set(saved, forKey: "wallpaperLuminance.v1")
+    }
 
     private static func fromFile(screen: NSScreen) -> CGImage? {
         guard let url = NSWorkspace.shared.desktopImageURL(for: screen),
@@ -83,9 +125,17 @@ enum WallpaperProvider {
         if let cached = luminanceCache[url], cached.count == count {
             lums = cached
         } else {
-            let measured = (0..<count).compactMap { luminance(of: CGImageSourceCreateImageAtIndex(src, $0, nil)) }
+            // 亮度测量用 64px 缩略图（kCGImageSourceThumbnailMaxPixelSize）：
+            // 全尺寸解码 8~16 帧 5K heic 要数秒（M3 实测"启动黑屏几秒"根因），缩略图毫秒级
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: false,
+                kCGImageSourceThumbnailMaxPixelSize: 64,
+            ]
+            let measured = (0..<count).compactMap { luminance(of: CGImageSourceCreateThumbnailAtIndex(src, $0, opts as CFDictionary)) }
             guard measured.count == count else { return CGImageSourceCreateImageAtIndex(src, 0, nil) }
             luminanceCache[url] = measured
+            persistLuminanceCache()
             lums = measured
         }
         // 亮度曲线：13 点峰值、夜间谷值（近似 Finder 的太阳高度变化）
@@ -141,9 +191,11 @@ enum WallpaperProvider {
 /// 无壁纸图时回退系统填充色，再不行暗色兜底。
 final class WallpaperView: NSView {
 
-    /// 图片就绪回调（TidyController 用于"全部就绪再落幕"的节流）
+    /// 图片就绪回调（TidyController 用于"全部就绪再落幕"的节流）。
+    /// 可能在后台线程触发（markReadyIfNeeded 由后台 deliver 调用），消费方须自行跳主队列。
     var onReady: (() -> Void)?
-    private(set) var isReady = false
+    private let readyLock = NSLock()
+    private var readyFired = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -154,7 +206,17 @@ final class WallpaperView: NSView {
 
     required init?(coder: NSCoder) { fatalError("不支持从 nib 创建") }
 
-    /// 主线程调用
+    /// 就绪去重（线程安全：后台 deliver 路径直接调用，不等主队列投递——
+    /// 自检的重入 RunLoop.run 不服务主队列，就绪信号走主队列会整体延迟到循环结束）
+    func markReadyIfNeeded() {
+        readyLock.lock()
+        let first = !readyFired
+        readyFired = true
+        readyLock.unlock()
+        if first { onReady?() }
+    }
+
+    /// 主线程调用（仅贴图，就绪信号见 markReadyIfNeeded）
     func display(_ image: CGImage?, fallbackFor screen: NSScreen) {
         if let image {
             layer?.contents = image
@@ -166,10 +228,6 @@ final class WallpaperView: NSView {
             let fill = NSWorkspace.shared.desktopImageOptions(for: screen)?[.fillColor] as? NSColor
             layer?.contents = nil
             layer?.backgroundColor = (fill ?? NSColor(white: 0.08, alpha: 1)).cgColor
-        }
-        if !isReady {
-            isReady = true
-            onReady?()
         }
     }
 }
@@ -198,8 +256,17 @@ final class TidyController: NSObject {
     private var wallpaperWindows: [NSWindow] = []
     private var refreshTimer: Timer?
     private var observers: [NSObjectProtocol] = []
-    /// 已就绪壁纸窗计数（自检 + 落幕节流用）
-    private(set) var readyWallpaperCount = 0
+    /// 桌面层交互监视器（tech-design §8.6：面板不成为 key，事件经本地监视器接管）
+    private var eventMonitors: [Any] = []
+    /// 桌面层双击判定
+    private var lastShelfClick: (time: TimeInterval, point: NSPoint, key: String)?
+    /// 已就绪壁纸窗计数（自检 + 落幕节流用；后台线程递增，锁保护）
+    private let readyLock = NSLock()
+    private var readyCountValue = 0
+    var readyWallpaperCount: Int {
+        get { readyLock.lock(); defer { readyLock.unlock() }; return readyCountValue }
+        set { readyLock.lock(); readyCountValue = newValue; readyLock.unlock() }
+    }
 
     private enum Const {
         static let refreshInterval: TimeInterval = 60     // 动态壁纸推进/截取路径的周期刷新
@@ -216,6 +283,7 @@ final class TidyController: NSObject {
 
     /// 壁纸覆盖窗数量（自检用）
     var wallpaperWindowCount: Int { wallpaperWindows.count }
+
 
     func toggleTidy() {
         isTidy ? tidyOff() : tidyOn()
@@ -245,8 +313,14 @@ final class TidyController: NSObject {
         wallpaperWindows.forEach { window in
             guard let view = window.contentView as? WallpaperView else { return }
             view.onReady = { [weak self] in
-                self?.readyWallpaperCount += 1
-                if self?.readyWallpaperCount == pending { tryReveal() }
+                guard let self else { return }
+                self.readyLock.lock()
+                self.readyCountValue += 1
+                let allReady = self.readyCountValue == pending
+                self.readyLock.unlock()
+                if allReady {
+                    DispatchQueue.main.async { tryReveal() }   // 后台线程触发，跳主队列做动画
+                }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Const.revealTimeout) { tryReveal() }
@@ -259,6 +333,7 @@ final class TidyController: NSObject {
         PanelController.shared.dismissIfVisible()   // 启动台开着先收
         isTidy = false
         removeObservers()
+        removeShelfMonitors()
         let closing = wallpaperWindows
         wallpaperWindows = []
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -289,6 +364,14 @@ final class TidyController: NSObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: Const.refreshInterval, repeats: true) { [weak self] _ in
             self?.refreshWallpapers()
         }
+        // 桌面显示条目变动（启动台右键勾选/设置页移除）→ 桌面层即时增删
+        observers.append(NotificationCenter.default.addObserver(
+            forName: DesktopVisibleStore.changedNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.refreshShelves() })
+        // 总开关（PRD §7.1 desktopShelfEnabled）→ 桌面层整体增删
+        observers.append(NotificationCenter.default.addObserver(
+            forName: SettingsCenter.changedNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.applyShelves() })
     }
 
     private func removeObservers() {
@@ -306,22 +389,121 @@ final class TidyController: NSObject {
         for screen in NSScreen.screens {
             wallpaperWindows.append(Self.makeWallpaperWindow(for: screen))
         }
+        applyShelves()
+    }
+
+    /// 桌面显示层按总开关增删（PRD §7.1：desktopShelfEnabled；设置切换时即时生效）
+    private func applyShelves() {
+        let enabled = SettingsCenter.shared.schema.desktopShelfEnabled
+        for window in wallpaperWindows {
+            guard let contentView = window.contentView else { continue }
+            let existing = contentView.subviews.compactMap { $0 as? DesktopShelfView }
+            if enabled {
+                if let shelf = existing.first {
+                    shelf.refresh()
+                } else {
+                    let shelf = DesktopShelfView(frame: contentView.bounds)
+                    shelf.autoresizingMask = [.width, .height]
+                    shelf.refresh()
+                    contentView.addSubview(shelf)
+                }
+            } else {
+                existing.forEach { $0.removeFromSuperview() }
+            }
+        }
+        if enabled {
+            installShelfMonitors()
+        } else {
+            removeShelfMonitors()
+        }
     }
 
     private func refreshWallpapers() {
         for (window, screen) in zip(wallpaperWindows, NSScreen.screens) {
             guard let view = window.contentView as? WallpaperView else { continue }
-            WallpaperProvider.image(for: screen) { [weak view] img in
+            // 双路并发：截屏与壁纸文件谁先就绪先显示谁，落幕（尤其启动即收拢）不黑屏（M3 反馈）。
+            // completionQueue: nil = 后台线程回调：就绪信号不经主队列（重入 RunLoop.run 不服务主队列），
+            // 贴图在此跳主队列；view.window 弱读仅作粗判（后台线程读窗口归属，误判无害）
+            WallpaperProvider.image(for: screen, fastReveal: true, completionQueue: nil) { [weak view] img in
                 guard let view, view.window != nil else { return }   // 窗口可能已被重建
-                view.display(img, fallbackFor: screen)
+                view.markReadyIfNeeded()
+                DispatchQueue.main.async {
+                    guard view.window != nil else { return }
+                    view.display(img, fallbackFor: screen)
+                }
             }
         }
     }
 
+    // MARK: 桌面显示层（tech-design §8.6）
+
+    private func refreshShelves() {
+        for window in wallpaperWindows {
+            window.contentView?.subviews
+                .compactMap { $0 as? DesktopShelfView }
+                .forEach { $0.refresh() }
+        }
+    }
+
+    /// 桌面层事件接管：面板不成为 key（不抢焦点），本地监视器命中图标后处理双击/右键
+    private func installShelfMonitors() {
+        removeShelfMonitors()
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            return (self?.handleShelfClick(event) ?? false) ? nil : event   // 命中则消费事件
+        }
+        if let monitor { eventMonitors.append(monitor) }
+    }
+
+    private func removeShelfMonitors() {
+        eventMonitors.forEach { NSEvent.removeMonitor($0) }
+        eventMonitors = []
+    }
+
+    /// 处理落在桌面层图标上的点击；返回是否已消费
+    private func handleShelfClick(_ event: NSEvent) -> Bool {
+        guard isTidy, let window = event.window,
+              let shelf = window.contentView?.subviews.first(where: { $0 is DesktopShelfView }),
+              let entry = (shelf as? DesktopShelfView)?.entry(at: event.locationInWindow) else { return false }
+
+        if event.type == .rightMouseDown {
+            let menu = NSMenu()
+            let reveal = NSMenuItem(title: "在 Finder 中显示", action: #selector(shelfReveal(_:)), keyEquivalent: "")
+            let restore = NSMenuItem(title: "恢复收起（不在桌面显示）", action: #selector(shelfRestore(_:)), keyEquivalent: "")
+            [reveal, restore].forEach { $0.target = self; $0.representedObject = entry.hiddenKey }
+            menu.addItem(reveal)
+            menu.addItem(restore)
+            NSMenu.popUpContextMenu(menu, with: event, for: shelf)
+            return true
+        }
+
+        // 双击打开（桌面语义：单击不响应）
+        let now = CACurrentMediaTime()
+        if let last = lastShelfClick, last.key == entry.hiddenKey,
+           now - last.time < 0.45, hypot(event.locationInWindow.x - last.point.x, event.locationInWindow.y - last.point.y) < 6 {
+            lastShelfClick = nil
+            NSWorkspace.shared.open(entry.path)
+            return true
+        }
+        lastShelfClick = (now, event.locationInWindow, entry.hiddenKey)
+        return true
+    }
+
+    @objc private func shelfReveal(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String,
+              let entry = AppIndex.entries.first(where: { $0.hiddenKey == key }) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([entry.path])
+    }
+
+    @objc private func shelfRestore(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        DesktopVisibleStore.remove(key: key)   // 广播触发 refreshShelves
+    }
+
     private static func makeWallpaperWindow(for screen: NSScreen) -> NSWindow {
-        let window = NSWindow(
+        let window = WallpaperPanel(
             contentRect: screen.frame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],   // 点击桌面层不激活 DeskHush（对齐桌面语义）
             backing: .buffered,
             defer: false
         )
@@ -339,5 +521,70 @@ final class TidyController: NSObject {
         wallpaper.autoresizingMask = [.width, .height]
         window.contentView = wallpaper
         return window
+    }
+}
+
+/// 壁纸覆盖窗（tech-design §8.6）：非激活面板——点击桌面层的图标不把 DeskHush 带到前台，
+/// 焦点仍留在用户当前应用；事件由本地监视器接管（面板本身不成为 key）。
+final class WallpaperPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+}
+
+// MARK: - 桌面显示层（tech-design §8.6 DesktopShelf）
+// 收拢时"保持桌面显示"的条目画在壁纸之上：48pt 图标、无名称（tooltip 显示），
+// 双击打开、右键菜单（Finder 显示 / 恢复收起）。位置自屏幕左上角网格排布。
+
+final class DesktopShelfView: NSView {
+
+    private enum Const {
+        static let topInset: CGFloat = 60        // 菜单栏下方留白
+        static let edgeInset: CGFloat = 20
+        static let iconSize: CGFloat = 48
+        static let pitchX: CGFloat = 88
+        static let pitchY: CGFloat = 62
+    }
+
+    private(set) var entries: [Entry] = []
+
+    override var isFlipped: Bool { true }
+
+    /// 收拢时保持桌面显示的条目（从启动台组合结果过滤；文件夹成员不显示）
+    func refresh() {
+        let visible = Set(DesktopVisibleStore.keys)
+        entries = AppIndex.entries.filter {
+            $0.kind == .desktopFile && $0.folderID == nil && visible.contains($0.hiddenKey)
+        }
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        subviews.forEach { $0.removeFromSuperview() }
+        guard bounds.width > Const.pitchX, bounds.height > Const.topInset else { return }
+        let rows = max(1, Int((bounds.height - Const.topInset - Const.edgeInset) / Const.pitchY))
+        for (i, entry) in entries.enumerated() {
+            let col = CGFloat(i / rows), row = CGFloat(i % rows)
+            let cell = GridCell(entry: entry)
+            cell.applyMetrics(
+                cellWidth: Const.iconSize + 8, cellHeight: Const.iconSize + 8, iconSize: Const.iconSize
+            )
+            cell.frame.origin = NSPoint(
+                x: Const.edgeInset + col * Const.pitchX,
+                y: Const.topInset + row * Const.pitchY
+            )
+            cell.setLabel(hidden: true)
+            cell.setSelected(false)
+            cell.toolTip = entry.name
+            addSubview(cell)
+        }
+    }
+
+    /// 命中检测（窗口坐标 → 图标）
+    func entry(at pointInWindow: NSPoint) -> Entry? {
+        let p = convert(pointInWindow, from: nil)
+        for cell in subviews.compactMap({ $0 as? GridCell }) where NSPointInRect(p, cell.frame) {
+            return cell.entry
+        }
+        return nil
     }
 }

@@ -4,9 +4,9 @@ import QuickLookThumbnailing
 // MARK: - 启动台条目与索引（M1）
 // 应用枚举 + 桌面文件枚举；独立实现，不依赖任何第三方库。
 
-/// 启动台中的一个条目（应用或桌面文件）
+/// 启动台中的一个条目（应用、桌面文件或文件夹，PRD §4.1）
 struct Entry {
-    enum Kind { case app, desktopFile }
+    enum Kind { case app, desktopFile, folder }
 
     let name: String        // 本地化显示名（如「访达」「系统设置」）
     let nameEn: String      // 英文原名（如 Finder、System Settings）
@@ -14,27 +14,77 @@ struct Entry {
     let kind: Kind
     let bundleID: String?   // 应用有，桌面文件为 nil
     let icon: NSImage
+    var folderID: String? = nil   // 文件夹条目有（FolderStore 的 id）
 
-    /// 隐藏列表的稳定标识：应用用 bundle id，桌面文件用路径
-    var hiddenKey: String { bundleID ?? path.path }
+    /// 隐藏列表的稳定标识：应用用 bundle id，桌面文件用路径，文件夹用 folder 前缀 id
+    var hiddenKey: String {
+        if kind == .folder { return "folder:\(folderID ?? "")" }
+        return bundleID ?? path.path
+    }
 }
 
 /// 应用与桌面文件的枚举/去重/缓存（tech-design §2 AppIndex）
 enum AppIndex {
 
     static private(set) var entries: [Entry] = []
+    /// 组合前的原始扫描结果（文件夹成员需要从这里取，PRD §4.1 展开面板）
+    static private(set) var rawEntries: [Entry] = []
     static private(set) var isLoaded = false
 
     /// 异步加载（每次呼出可重扫，M1 数据量小可接受；M2 改增量）
+    /// 主线程回调；输出 = 扫描结果 + 文件夹组合 + 自定义顺序（tech-design §8.3）
     static func load(completion: (() -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async {
             let scanned = scan()
             DispatchQueue.main.async {
-                entries = scanned
+                rawEntries = scanned
+                entries = composed(from: scanned)
                 isLoaded = true
                 completion?()
             }
         }
+    }
+
+    // MARK: 文件夹与自定义顺序的组合
+
+    /// 用最近一次扫描结果重组展示顺序（拖拽排序/建组/解散后即时生效，不必等下次重扫）
+    static func recompose() {
+        guard isLoaded, rawEntries.isEmpty == false || entries.isEmpty == false else { return }
+        entries = composed(from: rawEntries)
+    }
+
+    /// 把扫描结果与 FolderStore / EntryOrder 组合成启动台展示顺序：
+    /// 1. 已入文件夹的成员从顶层移出；2. 生成文件夹条目（合成图标）；
+    /// 3. 按 entryOrder 重排，order 外的条目按默认顺序追加，卸载条目自动剔除。
+    /// 注意：隐藏过滤在 Panel.reloadGrid 做（成员是否隐藏不影响文件夹存在性）。
+    private static func composed(from scanned: [Entry]) -> [Entry] {
+        let folders = FolderStore.folders
+        let byKey = Dictionary(scanned.map { ($0.hiddenKey, $0) }, uniquingKeysWith: { a, _ in a })
+
+        // 文件夹成员集合（成员已卸载的自动从文件夹剔除内存态引用，不写盘）
+        var memberKeysShown = Set<String>()
+        var folderEntries: [Entry] = []
+        for (id, folder) in folders {
+            let members = folder.memberKeys.compactMap { byKey[$0] }
+            guard !members.isEmpty else { continue }
+            memberKeysShown.formUnion(members.map { $0.hiddenKey })
+            folderEntries.append(Entry(
+                name: folder.name,
+                nameEn: folder.name,
+                path: URL(fileURLWithPath: "/dev/null/DeskHushFolder/\(id)"),
+                kind: .folder,
+                bundleID: nil,
+                icon: FolderIcon.compose(members: members),
+                folderID: id
+            ))
+        }
+
+        let topLevel = scanned.filter { !memberKeysShown.contains($0.hiddenKey) }
+        let all = topLevel + folderEntries
+        // applied(to:) 输出 = order 内按序 + 其余按默认顺序追加，完整覆盖 all
+        let orderedKeys = EntryOrder.applied(to: all.map { $0.hiddenKey })
+        let byHiddenKey = Dictionary(all.map { ($0.hiddenKey, $0) }, uniquingKeysWith: { a, _ in a })
+        return orderedKeys.compactMap { byHiddenKey[$0] }
     }
 
     // MARK: 扫描
@@ -105,9 +155,14 @@ enum AppIndex {
     /// 图标规格化：NSWorkspace.icon(forFile:) 只返回 32×32，而下采样 imageScaling 只缩不放，
     /// 应用图标在 128pt 格子里会显得极小。统一放大到 128pt 再交给网格。
     /// 注意 NSWorkspace 返回的是共享缓存实例，必须 copy 后再改 size。
+    /// 内存缓存（path → 图标）：每次呼出的重扫不再重复生成图标（171 项生成要数百毫秒~秒级）
+    private static var iconCache: [String: NSImage] = [:]
+
     private static func normalizedIcon(for path: String) -> NSImage {
+        if let cached = iconCache[path] { return cached }
         let icon = NSWorkspace.shared.icon(forFile: path).copy() as! NSImage
         icon.size = NSSize(width: 128, height: 128)
+        iconCache[path] = icon
         return icon
     }
 

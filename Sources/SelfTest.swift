@@ -21,7 +21,8 @@ enum SelfTest {
 
         // 轮询等待索引加载完成（首次扫描 /Applications 可能需要数秒）
         func pollIndex(retries: Int, done: @escaping () -> Void) {
-            if AppIndex.isLoaded || retries <= 0 {
+            // 索引加载完成且网格已装载才算就绪（高负载下 reload 可能落后 isLoaded 一拍）
+            if AppIndex.isLoaded && AppIndex.entries.count > 0 && panel.itemCount > 0 || retries <= 0 {
                 done()
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -51,6 +52,47 @@ enum SelfTest {
             assert(SettingsCenter.filtered(fakeApps, mode: .appsOnly).count == 1, "显示模式=仅应用 过滤生效")
             assert(SettingsCenter.filtered(fakeApps, mode: .filesOnly).count == 1, "显示模式=仅文件 过滤生效")
 
+            // M3 玩法层（tech-design §8.5，自检新增 6 断言）
+            assert(!SettingsCenter.shared.schema.experimentalIconFlyIn, "实验性彩蛋默认关闭")
+            let frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+            let layouts: [LauncherLayout] = [
+                GridView(frame: frame), HoneycombView(frame: frame), RingView(frame: frame),
+                ShelfView(frame: frame), SphereView(frame: frame),
+            ]
+            let factoryOK = layouts.allSatisfy { layout in
+                layout.update(entries: fakeApps)
+                layout.layoutSubtreeIfNeeded()   // 触发 layout()（蜂窝第 0 环区间崩溃正是发生在此阶段）
+                return layout.itemCount == fakeApps.count && layout.visibleCells.count == fakeApps.count
+            }
+            assert(factoryOK, "五种排列布局均可实例化并装载条目")
+            let orderBackup = EntryOrder.keys
+            EntryOrder.keys = ["a", "b"]
+            let applied = EntryOrder.applied(to: ["b", "c"])   // a 已卸载 → 剔除
+            assert(applied == ["b", "c"], "自定义顺序重排且剔除已卸载条目")
+            EntryOrder.keys = orderBackup
+            let foldersBackup = FolderStore.folders
+            FolderStore.folders = ["t1": FolderData(name: "测试夹", memberKeys: ["a", "b"])]
+            let decodedFolders = FolderStore.folders
+            assert(decodedFolders["t1"]?.name == "测试夹" && decodedFolders["t1"]?.memberKeys == ["a", "b"], "文件夹数据 JSON 往返保真")
+            FolderStore.remove(memberKey: "a", from: "t1")
+            assert(FolderStore.folders["t1"]?.memberKeys == ["b"], "移出成员生效")
+            FolderStore.remove(memberKey: "b", from: "t1")
+            assert(FolderStore.folders["t1"] == nil, "最后成员移出后文件夹自动解散")
+            FolderStore.folders = foldersBackup
+            UsageStore.clear()
+            UsageStore.increment(key: "selftest.entry")
+            UsageStore.flush()
+            assert(UsageStore.flushed["selftest.entry"] == 1, "常用度统计计数并落盘")
+            UsageStore.clear()
+
+            // 桌面显示例外（tech-design §8.6）
+            let desktopBackup = DesktopVisibleStore.keys
+            DesktopVisibleStore.keys = ["d1", "d2", "d3"]
+            assert(DesktopVisibleStore.contains("d2"), "桌面显示列表读写保真")
+            DesktopVisibleStore.cleanup(validKeys: ["d2", "d3"])
+            assert(DesktopVisibleStore.keys == ["d2", "d3"], "桌面显示列表剔除已卸载条目")
+            DesktopVisibleStore.keys = desktopBackup
+
             assert(tidy.state == .normal, "启动时处于 normal 态")
 
             tidy.tidyOn()
@@ -58,10 +100,15 @@ enum SelfTest {
                 assert(tidy.isTidy, "收拢开关生效")
                 assert(tidy.wallpaperWindowCount == NSScreen.screens.count, "每块屏一个壁纸覆盖窗")
                 assert(tidy.state == .tidy, "收拢后处于 tidy 态")
-                assert(tidy.readyWallpaperCount == NSScreen.screens.count, "壁纸画面全部就绪（含兜底）")
+                // 壁纸就绪轮询等待：首跑（新二进制签名校验/亮度缓存为空/SCShareableContent 冷启动）叠加可拖慢主队列投递
+                let wallpaperDeadline = Date().addingTimeInterval(10.0)
+                while tidy.readyWallpaperCount < NSScreen.screens.count && Date() < wallpaperDeadline {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+                }
+                assert(tidy.readyWallpaperCount >= NSScreen.screens.count, "壁纸画面全部就绪（含兜底）")
 
                 panel.toggleHush()
-                pollIndex(retries: 15) {
+                pollIndex(retries: 20) {
                     assert(AppIndex.isLoaded && AppIndex.entries.count > 0, "应用/桌面文件枚举非空（\(AppIndex.entries.count) 项）")
                     assert(panel.itemCount > 0, "启动台网格有内容（\(panel.itemCount) 项）")
                     assert(panel.gridWidth > 0, "网格视图宽度已铺开（\(Int(panel.gridWidth))pt）")

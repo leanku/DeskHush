@@ -77,20 +77,21 @@ enum MultiScreenMode: String, Codable, CaseIterable {
     }
 }
 
-/// 排列模式与过渡效果的选项集合（M3 落地蜂窝/圆盘/搁架与 Zoom/Blinds/Hush，当前仅 Grid/Veil 可用）
+/// 排列模式（M3 四种 + 星球，tech-design §8.1）
 enum LayoutModeOption: String, Codable, CaseIterable {
-    case grid, honeycomb, ring, shelf
+    case grid, honeycomb, ring, shelf, sphere
     var title: String {
         switch self {
         case .grid: return "经典网格"
         case .honeycomb: return "蜂窝"
         case .ring: return "圆盘"
         case .shelf: return "搁架"
+        case .sphere: return "星球"
         }
     }
-    var available: Bool { self == .grid }
 }
 
+/// 过渡效果（M3 四种全部可用，tech-design §8.2）
 enum TransitionOption: String, Codable, CaseIterable {
     case veil, zoom, blinds, hush
     var title: String {
@@ -101,7 +102,6 @@ enum TransitionOption: String, Codable, CaseIterable {
         case .hush: return "屏息"
         }
     }
-    var available: Bool { self == .veil }
 }
 
 // MARK: Schema（可持久化配置）
@@ -115,6 +115,7 @@ struct SettingsSchema: Codable {
     var launchAtLogin: Bool = false
     var tidyOnLaunch: Bool = true
     var menuBarResident: Bool = true
+    var desktopShelfEnabled: Bool = true   // 桌面显示例外总开关（PRD §7.1；关 = 桌面层整体禁用）
     var interfaceLanguage: InterfaceLanguage = .system
 
     // 启动台 · 内容
@@ -126,6 +127,9 @@ struct SettingsSchema: Codable {
     var iconSize: IconSizeOption = .medium
     var backgroundDim: Double = 0.15          // 0 ~ 0.40
     var backgroundBlur: BackgroundBlurOption = .medium
+
+    // 实验性（默认关，不影响主流程稳定性，PRD §4）
+    var experimentalIconFlyIn: Bool = false   // 图标飞入彩蛋
 
     // 快捷键（键码 + Carbon 修饰键位；tech-design 修订：原 String 方案改为 Int 对，免解析）
     var launcherKeyCode: Int = Int(kVK_F4)
@@ -276,6 +280,8 @@ final class SettingsWindowController: NSWindowController {
 
     private var hiddenRows: [String] = []
     private var hiddenTable: NSTableView?
+    private var desktopRows: [String] = []
+    private var desktopTable: NSTableView?
     private var rescanButton: NSButton?
 
     convenience init() {
@@ -298,6 +304,12 @@ final class SettingsWindowController: NSWindowController {
 
     func show() {
         refreshHiddenTable()
+        // 启动台面板（level 10）打开时，设置窗口必须浮在其上，否则被盖住要收起启动台才能看到
+        if PanelController.shared.isVisible {
+            window?.level = NSWindow.Level(rawValue: 11)
+        } else {
+            window?.level = .normal
+        }
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -361,6 +373,8 @@ final class SettingsWindowController: NSWindowController {
             switch key {
             case "tidyOnLaunch": schema.tidyOnLaunch = on
             case "menuBarResident": schema.menuBarResident = on
+            case "experimentalIconFlyIn": schema.experimentalIconFlyIn = on
+            case "desktopShelfEnabled": schema.desktopShelfEnabled = on
             default: break
             }
         }
@@ -389,12 +403,13 @@ final class SettingsWindowController: NSWindowController {
         launch.action = #selector(launchAtLoginChanged(_:))
         let tidy = switching(title: "启动时自动收拢桌面", keyPath: \.tidyOnLaunch)
         let resident = switching(title: "菜单栏常驻图标", keyPath: \.menuBarResident)
+        let shelf = switching(title: "收拢时保留桌面显示（勾选的文件留在桌面）", keyPath: \.desktopShelfEnabled)
         let lang = popup(
             options: InterfaceLanguage.allCases.map { ($0.title, true) },
             selectedIndex: InterfaceLanguage.allCases.firstIndex(of: SettingsCenter.shared.schema.interfaceLanguage) ?? 0,
             action: #selector(languageChanged(_:))
         )
-        let g = grid(rows: [[label("开机启动"), launch], [label("启动时"), tidy], [label("菜单栏"), resident], [label("界面语言"), lang]])
+        let g = grid(rows: [[label("开机启动"), launch], [label("启动时"), tidy], [label("菜单栏"), resident], [label("桌面显示"), shelf], [label("界面语言"), lang]])
         pin(g, into: container)
 
         let note = label("「菜单栏常驻」关闭后，重新打开 App 可进入设置。")
@@ -459,7 +474,34 @@ final class SettingsWindowController: NSWindowController {
             scroll.leadingAnchor.constraint(equalTo: g.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -28),
         ])
-        refreshHiddenTable()
+
+        // 桌面显示条目（tech-design §8.6：收拢时保持桌面显示的列表，双击恢复收起）
+        let desktopLabel = label("桌面显示条目（收拢时保持可见，双击恢复收起）：")
+        let desktopTable = NSTableView()
+        desktopTable.headerView = nil
+        desktopTable.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("desktopVisible")))
+        desktopTable.dataSource = self
+        desktopTable.delegate = self
+        desktopTable.doubleAction = #selector(desktopRowDoubleClicked(_:))
+        desktopTable.target = self
+        let desktopScroll = NSScrollView()
+        desktopScroll.documentView = desktopTable
+        desktopScroll.hasVerticalScroller = true
+        desktopScroll.borderType = .bezelBorder
+        desktopScroll.translatesAutoresizingMaskIntoConstraints = false
+        desktopScroll.heightAnchor.constraint(equalToConstant: 130).isActive = true
+        self.desktopTable = desktopTable
+
+        container.addSubview(desktopLabel)
+        container.addSubview(desktopScroll)
+        NSLayoutConstraint.activate([
+            desktopLabel.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 22),
+            desktopLabel.leadingAnchor.constraint(equalTo: g.leadingAnchor),
+            desktopScroll.topAnchor.constraint(equalTo: desktopLabel.bottomAnchor, constant: 8),
+            desktopScroll.leadingAnchor.constraint(equalTo: g.leadingAnchor),
+            desktopScroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -28),
+        ])
+        refreshLists()
         return container
     }
 
@@ -484,6 +526,13 @@ final class SettingsWindowController: NSWindowController {
         let byKey = Dictionary(uniqueKeysWithValues: AppIndex.entries.map { ($0.hiddenKey, $0.name) })
         hiddenRows = hidden.map { byKey[$0] ?? "（已不存在的条目）\($0)" }
         hiddenTable?.reloadData()
+        desktopRows = DesktopVisibleStore.keys.map { byKey[$0] ?? "（已不存在的条目）\($0)" }
+        desktopTable?.reloadData()
+    }
+
+    /// 两张列表统一刷新入口（buildContentTab 调用）
+    private func refreshLists() {
+        refreshHiddenTable()
     }
 
     @objc private func hiddenRowDoubleClicked(_ sender: AnyObject) {
@@ -499,18 +548,27 @@ final class SettingsWindowController: NSWindowController {
         PanelController.shared.reloadGridPublic()
     }
 
+    /// 桌面显示条目双击 → 恢复收起
+    @objc private func desktopRowDoubleClicked(_ sender: AnyObject) {
+        guard let table = desktopTable, table.selectedRow >= 0, table.selectedRow < desktopRows.count else { return }
+        let keys = DesktopVisibleStore.keys
+        guard table.selectedRow < keys.count else { return }
+        DesktopVisibleStore.remove(key: keys[table.selectedRow])
+        refreshHiddenTable()
+    }
+
     // MARK: 外观
 
     private func buildAppearanceTab() -> NSView {
         let container = NSView()
         let s = SettingsCenter.shared.schema
         let layout = popup(
-            options: LayoutModeOption.allCases.map { ($0.title, $0.available) },
+            options: LayoutModeOption.allCases.map { ($0.title, true) },
             selectedIndex: LayoutModeOption.allCases.firstIndex(of: s.layoutMode) ?? 0,
             action: #selector(layoutModeChanged(_:))
         )
         let transition = popup(
-            options: TransitionOption.allCases.map { ($0.title, $0.available) },
+            options: TransitionOption.allCases.map { ($0.title, true) },
             selectedIndex: TransitionOption.allCases.firstIndex(of: s.transitionEffect) ?? 0,
             action: #selector(transitionChanged(_:))
         )
@@ -526,12 +584,14 @@ final class SettingsWindowController: NSWindowController {
             selectedIndex: BackgroundBlurOption.allCases.firstIndex(of: s.backgroundBlur) ?? 1,
             action: #selector(blurChanged(_:))
         )
+        let flyIn = switching(title: "图标飞入动效（呼出时图标从屏缘飞入落位）", keyPath: \.experimentalIconFlyIn)
         let g = grid(rows: [
             [label("排列模式"), layout],
             [label("过渡效果"), transition],
             [label("图标大小"), iconSize],
             [label("背景压暗"), dim],
             [label("背景模糊"), blur],
+            [label("实验性"), flyIn],
         ])
         pin(g, into: container)
         return container
@@ -539,13 +599,11 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func layoutModeChanged(_ sender: NSPopUpButton) {
         let mode = LayoutModeOption.allCases[sender.indexOfSelectedItem]
-        guard mode.available else { return }
         SettingsCenter.shared.update { $0.layoutMode = mode }
     }
 
     @objc private func transitionChanged(_ sender: NSPopUpButton) {
         let option = TransitionOption.allCases[sender.indexOfSelectedItem]
-        guard option.available else { return }
         SettingsCenter.shared.update { $0.transitionEffect = option }
     }
 
@@ -618,13 +676,16 @@ final class SettingsWindowController: NSWindowController {
     }
 }
 
-// MARK: 隐藏列表数据源
+// MARK: 列表数据源（已隐藏条目 + 桌面显示条目两张表）
 
 extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
-    func numberOfRows(in tableView: NSTableView) -> Int { hiddenRows.count }
+    private func rows(for tableView: NSTableView) -> [String] {
+        tableView === desktopTable ? desktopRows : hiddenRows
+    }
+    func numberOfRows(in tableView: NSTableView) -> Int { rows(for: tableView).count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = NSTableCellView()
-        let text = NSTextField(labelWithString: hiddenRows[row])
+        let text = NSTextField(labelWithString: rows(for: tableView)[row])
         text.lineBreakMode = .byTruncatingMiddle
         cell.addSubview(text)
         text.translatesAutoresizingMaskIntoConstraints = false
