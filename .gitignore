@@ -26,13 +26,14 @@ project.lock.json
 
 # Editors
 .idea/
+.openidea/
 .vscode/
 *.swp
 
 # Logs
 *.log
 
-#
+# Local working data (machine-only)
 .work*
 
 #

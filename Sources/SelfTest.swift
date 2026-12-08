@@ -33,6 +33,24 @@ enum SelfTest {
         DispatchQueue.main.asyncAfter(deadline: .now() + Const.launchSettle) {
             print("DeskHush 自检（屏幕数：\(NSScreen.screens.count)）")
 
+            // 设置中心（Settings 模块，PRD §7）：默认值 + schema 持久化回路 + 显示模式过滤
+            let defaults = SettingsCenter.shared.schema
+            assert(defaults.tidyOnLaunch && defaults.displayMode == .all && defaults.menuBarResident, "设置默认值正确（启动即收拢/全部显示/菜单栏常驻）")
+            var roundtrip = SettingsSchema()
+            roundtrip.displayMode = .appsOnly
+            if let data = try? JSONEncoder().encode(roundtrip),
+               let decoded = try? JSONDecoder().decode(SettingsSchema.self, from: data) {
+                assert(decoded.displayMode == .appsOnly && decoded.schemaVersion == SettingsSchema.currentVersion, "schema JSON 往返一致（schemaVersion=\(decoded.schemaVersion)）")
+            } else {
+                assert(false, "schema JSON 往返一致（编码失败）")
+            }
+            let fakeApps = [
+                Entry(name: "测试应用", nameEn: "TestApp", path: URL(fileURLWithPath: "/tmp/Test.app"), kind: .app, bundleID: "test.app", icon: NSImage()),
+                Entry(name: "测试文件", nameEn: "test.txt", path: URL(fileURLWithPath: "/tmp/test.txt"), kind: .desktopFile, bundleID: nil, icon: NSImage()),
+            ]
+            assert(SettingsCenter.filtered(fakeApps, mode: .appsOnly).count == 1, "显示模式=仅应用 过滤生效")
+            assert(SettingsCenter.filtered(fakeApps, mode: .filesOnly).count == 1, "显示模式=仅文件 过滤生效")
+
             assert(tidy.state == .normal, "启动时处于 normal 态")
 
             tidy.tidyOn()

@@ -13,9 +13,23 @@ final class PanelController: NSObject, NSTextFieldDelegate {
     private var panels: [NSPanel] = []
     private var keyMonitor: Any?
     private var blurObserver: NSObjectProtocol?
+    private var settingsObserver: NSObjectProtocol?
     private var searchField: NSTextField?
     private var grid: GridView?
+    private var backdrop: LauncherBackdropView?
     private var query = ""
+
+    override init() {
+        super.init()
+        // 设置变更 → 外观即时生效（重排网格 + 背景重新渲染）
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: SettingsCenter.changedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isVisible else { return }
+            self.grid?.needsLayout = true
+            self.reloadGrid()
+        }
+    }
 
     private enum Const {
         static let fadeIn: TimeInterval = 0.18
@@ -51,9 +65,11 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         isVisible = true
 
         let primary = Self.screenContainingMouse()
+        let launcherEverywhere = SettingsCenter.shared.schema.multiScreenMode == .launcher
         for screen in NSScreen.screens {
             let panel = Self.makePanel(for: screen)
-            if screen == primary {
+            // 副屏行为（PRD §7.5）：纯遮罩（默认）或同步启动台
+            if screen == primary || launcherEverywhere {
                 panel.contentView?.addSubview(makeLauncherLayer(for: screen))
             }
             panels.append(panel)
@@ -87,6 +103,7 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         panels = []
         searchField = nil
         grid = nil
+        backdrop = nil
         query = ""
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = Const.fadeOut
@@ -101,11 +118,14 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         dismiss()
     }
 
-    /// 右键菜单「从启动台隐藏」
+    /// 右键菜单「从启动台隐藏」（列表在设置 → 内容里恢复）
     func hide(entry: Entry) {
-        var hidden = Set(UserDefaults.standard.stringArray(forKey: "hiddenKeys") ?? [])
-        hidden.insert(entry.hiddenKey)
-        UserDefaults.standard.set(Array(hidden), forKey: "hiddenKeys")
+        SettingsCenter.shared.addHidden(key: entry.hiddenKey)
+        reloadGrid()
+    }
+
+    /// 设置面板「重新扫描」/「恢复隐藏条目」调用的公开刷新入口
+    func reloadGridPublic() {
         reloadGrid()
     }
 
@@ -154,12 +174,16 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         blurObserver = nil
     }
 
-    /// 用「隐藏列表 + 当前搜索词」过滤索引并刷新网格
+    /// 用「显示模式 + 隐藏列表 + 当前搜索词」过滤索引并刷新网格
     private func reloadGrid() {
-        let hidden = Set(UserDefaults.standard.stringArray(forKey: "hiddenKeys") ?? [])
-        let visible = AppIndex.entries.filter { !hidden.contains($0.hiddenKey) }
-        let filtered = query.isEmpty ? visible : SearchEngine.filter(visible, query: query)
+        let hidden = Set(SettingsCenter.shared.hiddenKeys)
+        let visible = AppIndex.entries
+            .filter { !hidden.contains($0.hiddenKey) }
+        let modeFiltered = SettingsCenter.shared.filter(entries: visible)
+        let filtered = query.isEmpty ? modeFiltered : SearchEngine.filter(modeFiltered, query: query)
         grid?.update(entries: filtered)
+        grid?.needsLayout = true
+        self.backdrop?.refresh()
     }
 
     private static func screenContainingMouse() -> NSScreen? {
@@ -176,6 +200,7 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         backdrop.autoresizingMask = [.width, .height]
         backdrop.load(for: screen)
         container.addSubview(backdrop)
+        self.backdrop = backdrop
 
         // 搜索框（顶部居中，紧凑尺寸对齐原生）
         let field = NSTextField()
@@ -259,11 +284,12 @@ final class VeilView: NSVisualEffectView {
 }
 
 /// 启动台背景：壁纸快照 → 降采样 → 大半径高斯模糊 → 轻压暗（对齐原生 Launchpad「模糊壁纸」观感）。
-/// 图片未就绪时，底下还有 VeilView 的系统毛玻璃兜底。
+/// 模糊档位与压暗深度来自设置（PRD §7.3），设置变更即时重渲染。图片未就绪时底下有 VeilView 兜底。
 final class LauncherBackdropView: NSView {
 
     private var pressPoint: NSPoint?
     private var didDrag = false
+    private var lastSource: CGImage?
 
     /// 主线程调用
     func load(for screen: NSScreen) {
@@ -271,12 +297,20 @@ final class LauncherBackdropView: NSView {
         layer?.backgroundColor = NSColor(white: 0.05, alpha: 1).cgColor
         WallpaperProvider.image(for: screen) { [weak self] img in
             guard let self, self.window != nil else { return }
+            self.lastSource = img
             self.display(blurred: img)
         }
     }
 
+    /// 设置变更后重渲染（用最近一次壁纸快照）
+    func refresh() {
+        display(blurred: lastSource)
+    }
+
     private func display(blurred image: CGImage?) {
-        guard let image, let blurred = Self.gaussianBlurred(image) else { return }
+        guard let image else { return }
+        let s = SettingsCenter.shared.schema
+        guard let blurred = Self.gaussianBlurred(image, radius: s.backgroundBlur.radius, dim: s.backgroundDim) else { return }
         layer?.contents = blurred
         layer?.contentsGravity = .resizeAspectFill
         if let scale = window?.screen?.backingScaleFactor {
@@ -286,8 +320,8 @@ final class LauncherBackdropView: NSView {
     }
 
     /// 先缩小到 ~640px 宽再模糊：小图小半径 ≈ 原图大半径，毫秒级完成；
-    /// clampedToExtent 防模糊后边缘发虚；最后叠 15% 黑保证文字可读。
-    private static func gaussianBlurred(_ image: CGImage) -> CGImage? {
+    /// clampedToExtent 防模糊后边缘发虚；最后按设置叠黑压暗保证文字可读。
+    private static func gaussianBlurred(_ image: CGImage, radius: Double, dim: Double) -> CGImage? {
         let targetW = 640
         let scaleX = Double(targetW) / Double(image.width)
         let scaleY = scaleX
@@ -295,7 +329,7 @@ final class LauncherBackdropView: NSView {
         let extent = ci.extent
         guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
         filter.setValue(ci.clampedToExtent(), forKey: kCIInputImageKey)
-        filter.setValue(16.0, forKey: kCIInputRadiusKey)
+        filter.setValue(radius, forKey: kCIInputRadiusKey)
         guard let output = filter.outputImage?.cropped(to: extent) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ciCtx = CIContext()
@@ -305,7 +339,7 @@ final class LauncherBackdropView: NSView {
                                 space: colorSpace,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         g.draw(rendered, in: CGRect(x: 0, y: 0, width: w, height: h))
-        g.setFillColor(CGColor(gray: 0, alpha: 0.15))
+        g.setFillColor(CGColor(gray: 0, alpha: dim))
         g.fill(CGRect(x: 0, y: 0, width: w, height: h))
         return g.makeImage()
     }

@@ -23,9 +23,10 @@ final class GridView: NSView {
         // 每页固定 5 行 × 7 列，对齐原生启动台默认密度（tech-design「启动台视觉规格」）
         static let columns = 7
         static let rows = 5
-        static let cellWidth: CGFloat = 190
-        static let cellHeight: CGFloat = 200
-        static let iconSize: CGFloat = 112
+        // 图标大小来自设置（小 96 / 中 112 / 大 128，PRD §7.3）；格子尺寸随档位推导
+        static var iconSize: CGFloat { SettingsCenter.shared.schema.iconSize.pt }
+        static var cellWidth: CGFloat { iconSize + 78 }
+        static var cellHeight: CGFloat { iconSize + 88 }
         static let minGapX: CGFloat = 20
         static let minGapY: CGFloat = 16
         static let maxGapX: CGFloat = 66    // 原生列 pitch ≈253pt（190+66），留白向中心收拢

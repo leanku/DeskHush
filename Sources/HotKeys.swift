@@ -34,6 +34,13 @@ final class HotKeyCenter {
         handlers[id] = handler
     }
 
+    /// 全部注销（设置里改绑热键后重新注册用）
+    func unregisterAll() {
+        for (_, ref) in hotKeyRefs { UnregisterEventHotKey(ref) }
+        hotKeyRefs.removeAll()
+        handlers.removeAll()
+    }
+
     private func installIfNeeded() {
         guard !installed else { return }
         installed = true
