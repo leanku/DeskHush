@@ -45,6 +45,22 @@ enum SelfTest {
             } else {
                 assert(false, "schema JSON 往返一致（编码失败）")
             }
+            // 向后兼容解码：M2/M3 老版本 JSON 缺新键时不得整体失败（否则用户设置被重置）
+            let legacyJSON = """
+            {"schemaVersion":1,"launchAtLogin":true,"tidyOnLaunch":false,"menuBarResident":true,\
+            "displayMode":"all","layoutMode":"sphere","transitionEffect":"veil","iconSize":"medium",\
+            "backgroundDim":0.2,"backgroundBlur":"medium","launcherKeyCode":111,"launcherModifiers":0,\
+            "tidyKeyCode":4,"tidyModifiers":10485760,"multiScreenMode":"veil","interfaceLanguage":"zhHans"}
+            """
+            if let data = legacyJSON.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(SettingsSchema.self, from: data) {
+                assert(decoded.layoutMode == .sphere && decoded.tidyOnLaunch == false
+                       && decoded.desktopShelfShowAll == false && decoded.desktopShelfLayout == .follow
+                       && decoded.launcherKeyCode == 111,
+                       "老版本 JSON 缺新键解码兼容（设置不重置）")
+            } else {
+                assert(false, "老版本 JSON 缺新键解码兼容（解码失败）")
+            }
             let fakeApps = [
                 Entry(name: "测试应用", nameEn: "TestApp", path: URL(fileURLWithPath: "/tmp/Test.app"), kind: .app, bundleID: "test.app", icon: NSImage()),
                 Entry(name: "测试文件", nameEn: "test.txt", path: URL(fileURLWithPath: "/tmp/test.txt"), kind: .desktopFile, bundleID: nil, icon: NSImage()),
@@ -85,13 +101,44 @@ enum SelfTest {
             assert(UsageStore.flushed["selftest.entry"] == 1, "常用度统计计数并落盘")
             UsageStore.clear()
 
-            // 桌面显示例外（tech-design §8.6）
+            // 桌面钉选层（M4，tech-design §8.6/§8.7：钉选语义 + 布局参数化 + 独立排序键）
             let desktopBackup = DesktopVisibleStore.keys
-            DesktopVisibleStore.keys = ["d1", "d2", "d3"]
-            assert(DesktopVisibleStore.contains("d2"), "桌面显示列表读写保真")
-            DesktopVisibleStore.cleanup(validKeys: ["d2", "d3"])
-            assert(DesktopVisibleStore.keys == ["d2", "d3"], "桌面显示列表剔除已卸载条目")
+            DesktopVisibleStore.keys = ["test.app", "d2", "d3"]   // app 键（bundle id）与文件键混存
+            assert(DesktopVisibleStore.contains("test.app"), "桌面钉选列表收录应用键")
+            DesktopVisibleStore.cleanup(validKeys: ["test.app", "d3"])
+            assert(DesktopVisibleStore.keys == ["test.app", "d3"], "桌面钉选列表剔除已卸载条目")
             DesktopVisibleStore.keys = desktopBackup
+            let shelfOrderBackup = DesktopShelfOrder.keys
+            DesktopShelfOrder.keys = ["a", "b"]
+            assert(DesktopShelfOrder.applied(to: ["b", "c"]) == ["b", "c"], "桌面层独立排序键重排并剔除失效条目")
+            DesktopShelfOrder.move(entries: fakeApps, from: 0, to: 1)
+            assert(DesktopShelfOrder.keys == [fakeApps[1].hiddenKey, fakeApps[0].hiddenKey], "桌面层拖拽排序写回独立键")
+            DesktopShelfOrder.keys = shelfOrderBackup
+            let desktopLayouts: [LauncherLayout] = [GridView(frame: frame), HoneycombView(frame: frame), RingView(frame: frame), ShelfView(frame: frame), SphereView(frame: frame)]
+            let desktopOK = desktopLayouts.allSatisfy { layout in
+                layout.context = .desktop
+                layout.metrics = .desktop(labels: false)
+                layout.update(entries: fakeApps)
+                layout.layoutSubtreeIfNeeded()
+                return layout.itemCount == fakeApps.count && layout.visibleCells.count == fakeApps.count
+            }
+            assert(desktopOK, "五种排列以桌面度量实例化并装载钉选条目")
+
+            // 桌面语境超量收缩回归（M4 实测：fitIcon 公式曾写反 → 图标不减反增、格子溢出屏幕外，
+            // 表现为"显示全部后只见排序靠前的钉选条目"）
+            var many = fakeApps
+            for i in 0..<98 {
+                many.append(Entry(name: "应用\(i)", nameEn: "App\(i)", path: URL(fileURLWithPath: "/tmp/App\(i).app"), kind: .app, bundleID: "test.app.\(i)", icon: NSImage()))
+            }
+            let overflowGrid = GridView(frame: NSRect(x: 0, y: 0, width: 2560, height: 1440))
+            overflowGrid.context = .desktop
+            overflowGrid.metrics = .desktop(labels: false)
+            overflowGrid.update(entries: many)
+            overflowGrid.layoutSubtreeIfNeeded()
+            let overflowOK = overflowGrid.subviews.compactMap { $0 as? GridCell }.allSatisfy { cell in
+                cell.frame.minX >= -1 && cell.frame.maxX <= 2561 && cell.frame.minY >= -1 && cell.frame.maxY <= 1441
+            }
+            assert(overflowOK, "桌面超量条目（100 项）收缩后全部落在屏幕边界内")
 
             assert(tidy.state == .normal, "启动时处于 normal 态")
 
@@ -108,7 +155,7 @@ enum SelfTest {
                 assert(tidy.readyWallpaperCount >= NSScreen.screens.count, "壁纸画面全部就绪（含兜底）")
 
                 panel.toggleHush()
-                pollIndex(retries: 20) {
+                pollIndex(retries: 40) {
                     assert(AppIndex.isLoaded && AppIndex.entries.count > 0, "应用/桌面文件枚举非空（\(AppIndex.entries.count) 项）")
                     assert(panel.itemCount > 0, "启动台网格有内容（\(panel.itemCount) 项）")
                     assert(panel.gridWidth > 0, "网格视图宽度已铺开（\(Int(panel.gridWidth))pt）")
@@ -134,6 +181,31 @@ enum SelfTest {
                     DispatchQueue.main.asyncAfter(deadline: .now() + Const.animSettle) {
                         assert(!panel.isVisible && panel.panelCount == 0, "启动台收起且窗口移除")
                         assert(tidy.state == .tidy, "收起启动台后回到 tidy 态（桌面保持收拢）")
+
+                        // M4.2 集成回归：showAll → 桌面层装载全部应用与文件（真实环境 + 真实持久化设置）
+                        let showAllBackup = SettingsCenter.shared.schema.desktopShelfShowAll
+                        SettingsCenter.shared.update { $0.desktopShelfShowAll = true }
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.3))   // changedNotification → applyShelves → refresh
+                        let baseCount = AppIndex.entries.filter {
+                            ($0.kind == .app || $0.kind == .desktopFile) && $0.folderID == nil
+                        }.count
+                        print("  [diag] 桌面层诊断: \(tidy.shelfDebugInfo) 应有=\(baseCount)")
+                        // 像素级诊断：格子是否真的被排出来（frame/隐藏/透明度/窗口归属）
+                        if let shelf = tidy.shelfDebugViews.first,
+                           let grid = shelf.layoutViewForDebug as? LauncherLayout {
+                            let cells = grid.visibleCells
+                            let sample = cells.prefix(3).map { "f=\($0.frame) hidden=\($0.isHidden) a=\($0.alphaValue)" }
+                            print("  [diag] cells=\(cells.count) shelfFrame=\(shelf.frame) layoutFrame=\(grid.frame) inWindow=\(grid.window != nil) windowAlpha=\(shelf.window?.alphaValue ?? -1)")
+                            sample.forEach { print("  [diag]   \($0)") }
+                            let visibleOK = cells.count == baseCount && cells.allSatisfy {
+                                $0.frame.width > 1 && !$0.isHidden && $0.alphaValue > 0.99 && $0.window != nil
+                            }
+                            assert(visibleOK, "显示全部：桌面层格子实际可见可点（cells=\(cells.count)）")
+                        } else {
+                            assert(false, "显示全部：找不到桌面层或布局视图")
+                        }
+                        SettingsCenter.shared.update { $0.desktopShelfShowAll = showAllBackup }
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
 
                         tidy.toggleTidy()
                         DispatchQueue.main.asyncAfter(deadline: .now() + Const.animSettle) {

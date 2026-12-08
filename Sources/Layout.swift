@@ -7,6 +7,10 @@ import QuickLookThumbnailing
 // 排列由常用度/几何决定，不开放手动排序（PRD §4.1）。
 
 protocol LauncherLayout: NSView {
+    /// 布局语境（tech-design §8.7）：启动台面板 / 桌面钉选层（M4）
+    var context: LayoutContext { get set }
+    /// 布局度量（tech-design §8.7）：桌面层注入小图标 + 单屏；默认跟随启动台设置
+    var metrics: LayoutMetrics { get set }
     func update(entries: [Entry])
     var onActivate: ((Entry) -> Void)? { get set }
     var itemCount: Int { get }
@@ -26,6 +30,33 @@ extension LauncherLayout {
     func flipPage(_ delta: Int) {}
 }
 
+// MARK: - 布局语境与度量（M4，tech-design §8.7：排列两端共用，桌面层注入桌面度量）
+
+/// 布局语境：启动台面板 / 桌面钉选层
+enum LayoutContext { case launcher, desktop }
+
+/// 布局度量：iconSize 为 nil = 跟随启动台图标档位（GridView.Const 动态读取）；
+/// 桌面层注入固定小图标 + 单屏不翻页（tech-design §8.6/§8.7）
+struct LayoutMetrics {
+    var iconSize: CGFloat?
+    var pagingEnabled: Bool = true
+    /// 桌面层名称标签开关（desktopShelfLabels）；nil = 启动台默认显示
+    var showLabels: Bool?
+
+    static let launcher = LayoutMetrics(iconSize: nil)
+    /// 桌面层度量：图标档位跟随启动台设置（视觉一致，用户实测反馈），单屏不翻页
+    static func desktop(labels: Bool) -> LayoutMetrics {
+        LayoutMetrics(iconSize: nil, pagingEnabled: false, showLabels: labels)
+    }
+}
+
+extension LauncherLayout {
+    /// 生效尺寸：iconSize 有注入值时按启动台同款 padding 公式推导，否则动态读启动台设置
+    var effIconSize: CGFloat { metrics.iconSize ?? GridView.Const.iconSize }
+    var effCellWidth: CGFloat { metrics.iconSize.map { $0 + 78 } ?? GridView.Const.cellWidth }
+    var effCellHeight: CGFloat { metrics.iconSize.map { $0 + 88 } ?? GridView.Const.cellHeight }
+}
+
 // MARK: - Grid 经典网格（默认，对齐原生启动台）
 
 /// 分页网格视图：flipped 坐标，铺满父容器（搜索框以下的全部区域）。
@@ -41,12 +72,17 @@ final class GridView: NSView, LauncherLayout {
 
     /// 点击/回车激活一个条目
     var onActivate: ((Entry) -> Void)?
-    /// 拖拽排序落位（写 entryOrder 后由 Panel 重新组合刷新）
+    /// 拖拽排序落位（启动台写 entryOrder、桌面层写 desktopShelfOrder，注入决定；nil 回落 EntryOrder）
+    var moveOrder: (([Entry], Int, Int) -> Void)?
+    /// 排序写盘后由 Panel / DesktopShelf 重新组合刷新
     var onOrderChanged: (() -> Void)?
-    /// 拖 A 落到 B 上建组/入夹（Panel 决定 FolderStore 操作）
+    /// 拖 A 落到 B 上建组/入夹（Panel 决定 FolderStore 操作；桌面层不接 = 合并手势禁用）
     var onMerge: ((_ dragged: Entry, _ target: Entry) -> Void)?
-    /// 文件夹面板内把成员拖出面板（Panel 移出成员并关闭面板）
+    /// 文件夹面板内把成员拖出面板（Panel 移出成员并关闭面板；桌面层不接）
     var onDraggedOutside: ((Entry) -> Void)?
+
+    var context: LayoutContext = .launcher
+    var metrics: LayoutMetrics = .launcher
 
     enum Const {
         // 每页固定 5 行 × 7 列，对齐原生启动台默认密度（tech-design「启动台视觉规格」）
@@ -81,18 +117,69 @@ final class GridView: NSView, LauncherLayout {
     var itemCount: Int { entries.count }
     var visibleCells: [NSView] { cells.filter { !$0.isHidden } }
 
-    // MARK: 分页几何
+    // MARK: 分页几何（tech-design §8.7：尺寸从注入度量推导；桌面语境单屏收缩排满）
 
-    var columnCount: Int {
-        // 屏幕放不下最小间距时按容量收缩（正常屏幕恒为 7）
-        max(1, min(Const.columns, Int((bounds.width - 2 * Const.padding + Const.minGapX) / (Const.cellWidth + Const.minGapX))))
+    /// 给定图标基准的列/行容量（启动台上限 7×5 对齐密度；桌面语境不设上限，超量由 fitIcon 收缩消化）
+    private func dims(icon: CGFloat) -> (cols: Int, rows: Int) {
+        let cellW = icon + 78, cellH = icon + 88
+        var cols = max(1, Int((bounds.width - 2 * Const.padding + Const.minGapX) / (cellW + Const.minGapX)))
+        var rows = max(1, Int((bounds.height - 2 * Const.padding + Const.minGapY) / (cellH + Const.minGapY)))
+        if metrics.pagingEnabled {
+            cols = min(Const.columns, cols)
+            rows = min(Const.rows, rows)
+        }
+        return (cols, rows)
     }
 
-    var rowCount: Int {
-        max(1, min(Const.rows, Int((bounds.height - 2 * Const.padding + Const.minGapY) / (Const.cellHeight + Const.minGapY))))
+    /// 桌面语境：钉选条目超出单屏容量时按比例收缩图标排满单屏（PRD §5）
+    /// 容量与 icon² 成反比：icon *= sqrt(capacity/count) 恰使容量追平条目数（×0.98 留余量）。
+    /// 迭代至容量 ≥ 条目数为止——单调收敛；floor 取整使临界区每轮容量增长慢，不能固定轮数
+    private func fitIcon() -> CGFloat {
+        var icon = effIconSize
+        guard !metrics.pagingEnabled else { return icon }
+        for _ in 0..<30 {
+            let d = dims(icon: icon)
+            guard entries.count > d.cols * d.rows, icon > 24 else { break }
+            icon = max(24, icon * sqrt(CGFloat(d.cols * d.rows) / CGFloat(entries.count)) * 0.98)
+        }
+        return icon
     }
 
-    var pageCapacity: Int { columnCount * rowCount }
+    /// 当前布局几何（layoutCells 与拖拽让位预览共用同一套数）
+    private struct GridGeometry {
+        let cols: Int, rows: Int, capacity: Int
+        let gapX: CGFloat, gapY: CGFloat
+        let startX: CGFloat, startY: CGFloat
+        let cellW: CGFloat, cellH: CGFloat, icon: CGFloat
+    }
+
+    private func currentGeometry() -> GridGeometry {
+        let icon = metrics.pagingEnabled ? effIconSize : fitIcon()
+        let cellW = icon + 78, cellH = icon + 88
+        let d = dims(icon: icon)
+        let cols = d.cols, rows = d.rows
+        let colsSpan = CGFloat(cols) * cellW + CGFloat(cols - 1) * Const.minGapX
+        let gapX = min(Const.maxGapX, max(Const.minGapX, (bounds.width - 2 * Const.padding - colsSpan) / CGFloat(max(1, cols - 1))))
+        let rowsSpan = CGFloat(rows) * cellH + CGFloat(rows - 1) * Const.minGapY
+        let gapY = min(Const.maxGapY, max(Const.minGapY, (bounds.height - 2 * Const.padding - rowsSpan) / CGFloat(max(1, rows - 1))))
+        let gridWidth = CGFloat(cols) * cellW + CGFloat(cols - 1) * gapX
+        let gridHeight = CGFloat(rows) * cellH + CGFloat(rows - 1) * gapY
+        return GridGeometry(
+            cols: cols, rows: rows, capacity: cols * rows,
+            gapX: gapX, gapY: gapY,
+            startX: (bounds.width - gridWidth) / 2,
+            startY: max(Const.padding, (bounds.height - gridHeight) / 2),
+            cellW: cellW, cellH: cellH, icon: icon
+        )
+    }
+
+    var columnCount: Int { currentGeometry().cols }
+    var rowCount: Int { currentGeometry().rows }
+
+    /// 桌面语境单页容量 = max(网格容量, 条目数)——所有条目强制同页，超出由 fitIcon 收缩消化
+    var pageCapacity: Int {
+        metrics.pagingEnabled ? currentGeometry().capacity : max(currentGeometry().capacity, entries.count)
+    }
 
     var pageCount: Int { max(1, (entries.count + pageCapacity - 1) / pageCapacity) }
 
@@ -102,7 +189,7 @@ final class GridView: NSView, LauncherLayout {
         entries = newEntries
         cells.forEach { $0.removeFromSuperview() }
         cells = entries.map { GridCell(entry: $0) }
-        cells.forEach { addSubview($0) }
+        cells.forEach { $0.cellContext = context; addSubview($0) }
         pageIndex = min(pageIndex, pageCount - 1)
         selectedIndex = entries.isEmpty ? nil : pageIndex * pageCapacity
         rebuildDots()
@@ -120,46 +207,29 @@ final class GridView: NSView, LauncherLayout {
 
     private func layoutCells() {
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let cols = columnCount
+        let g = currentGeometry()
         let capacity = pageCapacity
-
-        // 间距在允许范围内均匀取值，整块网格水平/垂直居中（对齐原生启动台的分布）
-        let colsSpan = CGFloat(cols) * Const.cellWidth + CGFloat(cols - 1) * Const.minGapX
-        let gapX = min(Const.maxGapX, max(Const.minGapX, (bounds.width - 2 * Const.padding - colsSpan) / CGFloat(max(1, cols - 1))))
-        let rowsSpan = CGFloat(rowCount) * Const.cellHeight + CGFloat(rowCount - 1) * Const.minGapY
-        let gapY = min(Const.maxGapY, max(Const.minGapY, (bounds.height - 2 * Const.padding - rowsSpan) / CGFloat(max(1, rowCount - 1))))
-        let gridWidth = CGFloat(cols) * Const.cellWidth + CGFloat(cols - 1) * gapX
-        let gridHeight = CGFloat(rowCount) * Const.cellHeight + CGFloat(rowCount - 1) * gapY
-        let startX = (bounds.width - gridWidth) / 2
-        let startY = max(Const.padding, (bounds.height - gridHeight) / 2)
 
         for (i, cell) in cells.enumerated() {
             let page = i / capacity
             let inPage = i % capacity
-            let x = startX + CGFloat(inPage % cols) * (Const.cellWidth + gapX)
-            let y = startY + CGFloat(inPage / cols) * (Const.cellHeight + gapY)
-            cell.frame = NSRect(x: x, y: y, width: Const.cellWidth, height: Const.cellHeight)
-            cell.applyMetrics(cellWidth: Const.cellWidth, cellHeight: Const.cellHeight, iconSize: Const.iconSize)
-            cell.isHidden = page != pageIndex
+            let x = g.startX + CGFloat(inPage % g.cols) * (g.cellW + g.gapX)
+            let y = g.startY + CGFloat(inPage / g.cols) * (g.cellH + g.gapY)
+            cell.frame = NSRect(x: x, y: y, width: g.cellW, height: g.cellH)
+            cell.applyMetrics(cellWidth: g.cellW, cellHeight: g.cellH, iconSize: g.icon)
+            cell.isHidden = metrics.pagingEnabled ? (page != pageIndex) : false
+            // 桌面层名称标签开关（desktopShelfLabels，默认关）
+            cell.setLabel(hidden: context == .desktop && metrics.showLabels != true)
         }
     }
 
     /// 第 i 个可见 cell 的落位 frame（拖拽让位预览复用同一套几何）
-    private func targetFrame(forVisibleIndex i: Int) -> NSRect {
-        let cols = columnCount
+    private func targetFrame(forVisibleIndex i: Int, in g: GridGeometry) -> NSRect {
         let capacity = pageCapacity
-        let colsSpan = CGFloat(cols) * Const.cellWidth + CGFloat(cols - 1) * Const.minGapX
-        let gapX = min(Const.maxGapX, max(Const.minGapX, (bounds.width - 2 * Const.padding - colsSpan) / CGFloat(max(1, cols - 1))))
-        let rowsSpan = CGFloat(rowCount) * Const.cellHeight + CGFloat(rowCount - 1) * Const.minGapY
-        let gapY = min(Const.maxGapY, max(Const.minGapY, (bounds.height - 2 * Const.padding - rowsSpan) / CGFloat(max(1, rowCount - 1))))
-        let gridWidth = CGFloat(cols) * Const.cellWidth + CGFloat(cols - 1) * gapX
-        let gridHeight = CGFloat(rowCount) * Const.cellHeight + CGFloat(rowCount - 1) * gapY
-        let startX = (bounds.width - gridWidth) / 2
-        let startY = max(Const.padding, (bounds.height - gridHeight) / 2)
         let inPage = i % capacity
-        let x = startX + CGFloat(inPage % cols) * (Const.cellWidth + gapX)
-        let y = startY + CGFloat(inPage / cols) * (Const.cellHeight + gapY)
-        return NSRect(x: x, y: y, width: Const.cellWidth, height: Const.cellHeight)
+        let x = g.startX + CGFloat(inPage % g.cols) * (g.cellW + g.gapX)
+        let y = g.startY + CGFloat(inPage / g.cols) * (g.cellH + g.gapY)
+        return NSRect(x: x, y: y, width: g.cellW, height: g.cellH)
     }
 
     // MARK: 翻页
@@ -335,6 +405,10 @@ final class GridView: NSView, LauncherLayout {
             return
         }
         let p = convert(event.locationInWindow, from: nil)
+        guard metrics.pagingEnabled else {
+            pressPoint = p   // 桌面层无翻页：只跟随拖起位置（350ms 后以此处为拖起位置）
+            return
+        }
         dragAccum += event.deltaX
         if abs(dragAccum) > Const.dragThreshold {
             didDrag = true
@@ -354,6 +428,22 @@ final class GridView: NSView, LauncherLayout {
             return
         }
         guard !didDrag else { return }
+        if context == .desktop {
+            // 桌面语义（M4）：单击不响应，双击打开（450ms 内同条目近距二次点击）
+            if let entry = pressEntry, let p = pressPoint {
+                let now = CACurrentMediaTime()
+                if let last = lastDesktopClick, last.key == entry.hiddenKey,
+                   now - last.time < 0.45, hypot(p.x - last.point.x, p.y - last.point.y) < 6 {
+                    lastDesktopClick = nil
+                    onActivate?(entry)
+                } else {
+                    lastDesktopClick = (entry.hiddenKey, now, p)
+                }
+            }
+            pressEntry = nil
+            pressPoint = nil
+            return
+        }
         if let entry = pressEntry {
             onActivate?(entry)
         } else {
@@ -362,6 +452,9 @@ final class GridView: NSView, LauncherLayout {
         pressEntry = nil
         pressPoint = nil
     }
+
+    /// 桌面语境双击判定（启动台不用）
+    private var lastDesktopClick: (key: String, time: TimeInterval, point: NSPoint)?
 
     /// 命中测试：点落在哪个未隐藏格子上（格子间无重叠，直接按 frame 判断）
     private func cellEntry(at p: NSPoint) -> Entry? {
@@ -403,8 +496,8 @@ final class GridView: NSView, LauncherLayout {
         frame.origin = NSPoint(x: p.x - frame.width / 2, y: p.y - frame.height / 2)
         dragged.frame = frame
 
-        // 拖出面板（文件夹成员移出，PRD §4.1）：只通知一次
-        if let entry = pressEntry, !outsideNotified, let w = window {
+        // 拖出面板（文件夹成员移出，PRD §4.1；桌面层不接 = 无此手势）：只通知一次
+        if let entry = pressEntry, !outsideNotified, onDraggedOutside != nil, let w = window {
             let screenPoint = NSEvent.mouseLocation
             let inWindow = w.convertFromScreen(NSRect(origin: screenPoint, size: .zero)).origin
             let local = convert(inWindow, from: nil)
@@ -432,9 +525,12 @@ final class GridView: NSView, LauncherLayout {
         }
         guard target >= 0 else { return }
 
-        // 合并意图：落点贴近目标中心并悬停 200ms（PRD §4.1）
-        let nearCenter = bestDist < Const.cellWidth * Const.mergeHoverZone
-        if nearCenter {
+        // 合并意图：落点贴近目标中心并悬停 200ms（PRD §4.1；桌面层不接 onMerge = 禁用）
+        let nearCenter = bestDist < currentGeometry().cellW * Const.mergeHoverZone
+        if onMerge == nil {
+            if let hoverIndex = mergeHover?.index { cells[hoverIndex].setMergeHint(false) }
+            mergeHover = nil
+        } else if nearCenter {
             if mergeHover?.index != target {
                 mergeHover = (target, CACurrentMediaTime())
                 cells[target].setMergeHint(false)
@@ -449,7 +545,8 @@ final class GridView: NSView, LauncherLayout {
         // 排序让位预览：目标格平滑挪到被拖格原位（两两交换链的第一步）
         if !nearCenter, target != idx {
             cells[target].setMergeHint(false)
-            let origin = targetFrame(forVisibleIndex: idx).origin
+            let g = currentGeometry()
+            let origin = targetFrame(forVisibleIndex: idx, in: g).origin
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = Const.reorderDuration
                 ctx.allowsImplicitAnimation = true
@@ -495,11 +592,16 @@ final class GridView: NSView, LauncherLayout {
         }
         draggedIndex = nil
         pressEntry = nil
-        guard target >= 0, bestDist < Const.cellWidth * 1.2 else {
+        guard target >= 0, bestDist < currentGeometry().cellW * 1.2 else {
             needsLayout = true   // 没有有效落点：弹回原位
             return
         }
-        EntryOrder.move(entries: entries, from: idx, to: target)
+        // 排序写回：启动台写 entryOrder，桌面层写 desktopShelfOrder（注入；nil 回落启动台）
+        if let moveOrder {
+            moveOrder(entries, idx, target)
+        } else {
+            EntryOrder.move(entries: entries, from: idx, to: target)
+        }
         onOrderChanged?()
     }
 }
@@ -544,6 +646,8 @@ final class GridCell: NSView {
     private var selected = false
     private var dragging = false
     private var metrics = (cellWidth: GridView.Const.cellWidth, iconSize: GridView.Const.iconSize)
+    /// 所属语境（M4）：桌面层格子右键走钉选菜单，不走启动台隐藏
+    var cellContext: LayoutContext = .launcher
 
     init(entry: Entry) {
         self.entry = entry
@@ -644,13 +748,17 @@ final class GridCell: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         let menu = NSMenu()
-        if entry.kind == .folder {
+        if cellContext == .desktop {
+            // 桌面钉选层菜单（M4）：Finder 显示 / 移除钉选（恢复收起）
+            menu.addItem(withTitle: "在 Finder 中显示", action: #selector(revealInFinder), keyEquivalent: "")
+            menu.addItem(withTitle: "从桌面移除（恢复收起）", action: #selector(toggleDesktopVisible), keyEquivalent: "")
+        } else if entry.kind == .folder {
             menu.addItem(withTitle: "解散文件夹", action: #selector(dissolveFolder), keyEquivalent: "")
         } else if entry.folderID == nil {
             menu.addItem(withTitle: "在 Finder 中显示", action: #selector(revealInFinder), keyEquivalent: "")
             menu.addItem(withTitle: "从启动台隐藏", action: #selector(hideFromLauncher), keyEquivalent: "")
-            if entry.kind == .desktopFile {
-                // 桌面显示例外（PRD §4：收拢时保持桌面显示）
+            if entry.kind == .app || entry.kind == .desktopFile {
+                // 桌面钉选（M4：应用与桌面文件均可，PRD §4 桌面显示（钉选层））
                 let visible = DesktopVisibleStore.contains(entry.hiddenKey)
                 let title = visible ? "恢复收起（不在桌面显示）" : "收拢时保持桌面显示"
                 menu.addItem(withTitle: title, action: #selector(toggleDesktopVisible), keyEquivalent: "")
@@ -705,9 +813,10 @@ final class GridCell: NSView {
 // MARK: - 布局几何共享工具
 
 enum LayoutGeometry {
-    /// 重建格子（三布局通用）
-    static func makeCells(entries: [Entry], in view: NSView) -> [GridCell] {
+    /// 重建格子（五布局通用；context 决定格子右键菜单语义）
+    static func makeCells(entries: [Entry], in view: NSView, context: LayoutContext = .launcher) -> [GridCell] {
         let cells = entries.map { GridCell(entry: $0) }
+        if context == .desktop { cells.forEach { $0.cellContext = .desktop } }
         cells.forEach { view.addSubview($0) }
         return cells
     }
@@ -729,6 +838,9 @@ final class HoneycombView: NSView, LauncherLayout {
     private var ticker: Timer?
 
     var onActivate: ((Entry) -> Void)?
+
+    var context: LayoutContext = .launcher
+    var metrics: LayoutMetrics = .launcher
 
     var itemCount: Int { entries.count }
     var visibleCells: [NSView] { cells }
@@ -769,7 +881,7 @@ final class HoneycombView: NSView, LauncherLayout {
             UsageStore.count(for: $0.hiddenKey) > UsageStore.count(for: $1.hiddenKey)
         }
         cells.forEach { $0.removeFromSuperview() }
-        cells = LayoutGeometry.makeCells(entries: entries, in: self)
+        cells = LayoutGeometry.makeCells(entries: entries, in: self, context: context)
         selectedIndex = entries.isEmpty ? nil : 0
         needsLayout = true
     }
@@ -782,13 +894,13 @@ final class HoneycombView: NSView, LauncherLayout {
     }
 
     /// 环距（布局与平移边界共用）
-    private var ringPitch: CGFloat { GridView.Const.cellHeight * 0.78 }
+    private var ringPitch: CGFloat { effCellHeight * 0.78 }
 
     /// 蜂窝内容半径：中心到最外环（平移边界依据）
     private var contentRadius: CGFloat {
         guard !cells.isEmpty else { return 0 }
         let maxRing = Self.ring(of: cells.count - 1)
-        return CGFloat(maxRing) * ringPitch + GridView.Const.cellHeight / 2
+        return CGFloat(maxRing) * ringPitch + effCellHeight / 2
     }
 
     /// 平移边界（M3 反馈"上下左右随意拖动不合理"）：蜂窝中心最大偏离屏心距离，
@@ -824,9 +936,9 @@ final class HoneycombView: NSView, LauncherLayout {
             // 实时距离决定——平移蜂窝时图标随位置连续变大变小，而不是固定环号的静态排布
             let dist = hypot(bx - viewCenter.x, by - viewCenter.y)
             let scale = max(0.45, 1 - dist / falloff)
-            let w = GridView.Const.cellWidth * scale
-            let h = GridView.Const.cellHeight * scale
-            cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: GridView.Const.iconSize * scale)
+            let w = effCellWidth * scale
+            let h = effCellHeight * scale
+            cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: effIconSize * scale)
             cell.frame.origin = NSPoint(x: bx - w / 2, y: by - h / 2)
             cell.alphaValue = max(0.45, scale)
             cell.setLabel(hidden: scale < 0.7 && i != selectedIndex)
@@ -949,6 +1061,9 @@ final class RingView: NSView, LauncherLayout {
 
     var onActivate: ((Entry) -> Void)?
 
+    var context: LayoutContext = .launcher
+    var metrics: LayoutMetrics = .launcher
+
     var itemCount: Int { entries.count }
     var visibleCells: [NSView] { cells }
 
@@ -958,7 +1073,7 @@ final class RingView: NSView, LauncherLayout {
             UsageStore.count(for: $0.hiddenKey) > UsageStore.count(for: $1.hiddenKey)
         }
         cells.forEach { $0.removeFromSuperview() }
-        cells = LayoutGeometry.makeCells(entries: entries, in: self)
+        cells = LayoutGeometry.makeCells(entries: entries, in: self, context: context)
         focusIndex = entries.isEmpty ? 0 : 0
         alignAngle()
         needsLayout = true
@@ -1015,9 +1130,9 @@ final class RingView: NSView, LauncherLayout {
             let cy = center.y + sin(rad) * radius
             let focused = i == focusIndex
             let scale: CGFloat = focused ? 1.45 : 1.0
-            let w = GridView.Const.cellWidth * scale
-            let h = GridView.Const.cellHeight * scale
-            cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: GridView.Const.iconSize * scale)
+            let w = effCellWidth * scale
+            let h = effCellHeight * scale
+            cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: effIconSize * scale)
             cell.frame.origin = NSPoint(x: cx - w / 2, y: cy - h / 2)
             cell.alphaValue = focused ? 1 : 0.6
             cell.setLabel(hidden: !focused)   // 只有选中项显示名称（放大居中，PRD §5）
@@ -1049,7 +1164,7 @@ final class RingView: NSView, LauncherLayout {
         onActivate?(entries[focusIndex])
     }
 
-    // 鼠标：点击格子启动，点空白收起
+    // 鼠标：点击格子启动，点空白收起（桌面层空白点击不收起）
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if let idx = cells.firstIndex(where: { NSPointInRect(p, $0.frame) }) {
@@ -1059,7 +1174,7 @@ final class RingView: NSView, LauncherLayout {
                 focusIndex = idx
                 alignAngle()
             }
-        } else {
+        } else if context == .launcher {
             PanelController.shared.dismiss()
         }
     }
@@ -1077,6 +1192,9 @@ final class ShelfView: NSView, LauncherLayout {
     private var ticker: Timer?
 
     var onActivate: ((Entry) -> Void)?
+
+    var context: LayoutContext = .launcher
+    var metrics: LayoutMetrics = .launcher
 
     var itemCount: Int { entries.count }
     var visibleCells: [NSView] { cells }
@@ -1098,7 +1216,7 @@ final class ShelfView: NSView, LauncherLayout {
     func update(entries newEntries: [Entry]) {
         entries = newEntries
         cells.forEach { $0.removeFromSuperview() }
-        cells = LayoutGeometry.makeCells(entries: entries, in: self)
+        cells = LayoutGeometry.makeCells(entries: entries, in: self, context: context)
         focusIndex = 0
         displayIndex = 0
         needsLayout = true
@@ -1114,17 +1232,17 @@ final class ShelfView: NSView, LauncherLayout {
     private func layoutCells() {
         guard bounds.width > 0, bounds.height > 0, !cells.isEmpty else { return }
         let centerY = bounds.midY
-        let focusSize = GridView.Const.iconSize * 1.4
+        let focusSize = effIconSize * 1.4
         let pitch = focusSize + 44
-        let baseSize = GridView.Const.iconSize
+        let baseSize = effIconSize
 
         for (i, cell) in cells.enumerated() {
             // 连续距离插值：图标大小 / 透明度 / 标签随与焦点的距离平滑渐变
             let d = CGFloat(i) - displayIndex
             let proximity = max(0, 1 - min(abs(d), 1))
             let iconSize = baseSize + (focusSize - baseSize) * proximity
-            let w = GridView.Const.cellWidth * (iconSize / baseSize)
-            let h = GridView.Const.cellHeight * (iconSize / baseSize)
+            let w = effCellWidth * (iconSize / baseSize)
+            let h = effCellHeight * (iconSize / baseSize)
             cell.applyMetrics(cellWidth: w, cellHeight: h, iconSize: iconSize)
             let x = bounds.midX + d * pitch - w / 2
             cell.frame.origin = NSPoint(x: x, y: centerY - h / 2)
@@ -1165,7 +1283,7 @@ final class ShelfView: NSView, LauncherLayout {
         onActivate?(entries[focusIndex])
     }
 
-    // 鼠标：点击格子启动（含切换焦点），点空白收起
+    // 鼠标：点击格子启动（含切换焦点），点空白收起（桌面层空白点击不收起）
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if let idx = cells.firstIndex(where: { NSPointInRect(p, $0.frame) }) {
@@ -1175,7 +1293,7 @@ final class ShelfView: NSView, LauncherLayout {
                 focusIndex = idx
                 needsLayout = true
             }
-        } else {
+        } else if context == .launcher {
             PanelController.shared.dismiss()
         }
     }
@@ -1221,6 +1339,9 @@ final class SphereView: NSView, LauncherLayout {
 
     var onActivate: ((Entry) -> Void)?
 
+    var context: LayoutContext = .launcher
+    var metrics: LayoutMetrics = .launcher
+
     var itemCount: Int { entries.count }
     var visibleCells: [NSView] { cells }
 
@@ -1260,7 +1381,7 @@ final class SphereView: NSView, LauncherLayout {
             UsageStore.count(for: $0.hiddenKey) > UsageStore.count(for: $1.hiddenKey)
         }
         cells.forEach { $0.removeFromSuperview() }
-        cells = LayoutGeometry.makeCells(entries: entries, in: self)
+        cells = LayoutGeometry.makeCells(entries: entries, in: self, context: context)
         selectedIndex = entries.isEmpty ? nil : 0
         zOrder = []
         needsLayout = true
@@ -1296,9 +1417,9 @@ final class SphereView: NSView, LauncherLayout {
         let pitchRad = pitch * .pi / 180
         let cyaw = cos(yawRad), syaw = sin(yawRad)
         let cpitch = cos(pitchRad), spitch = sin(pitchRad)
-        let baseW = GridView.Const.cellWidth * Const.baseScale
-        let baseH = GridView.Const.cellHeight * Const.baseScale
-        let baseIcon = GridView.Const.iconSize * Const.baseScale
+        let baseW = effCellWidth * Const.baseScale
+        let baseH = effCellHeight * Const.baseScale
+        let baseIcon = effIconSize * Const.baseScale
 
         var depths: [(index: Int, z: CGFloat)] = []
         depths.reserveCapacity(cells.count)

@@ -31,6 +31,10 @@ enum AppIndex {
     static private(set) var rawEntries: [Entry] = []
     static private(set) var isLoaded = false
 
+    /// 索引更新广播（load 完成 / recompose 后主线程发出）——桌面钉选层等常驻视图据此刷新
+    /// （tech-design §8.6：修复"启动即收拢时索引未就绪、桌面层空白且永不刷新"的竞态）
+    static let didUpdateNotification = Notification.Name("AppIndex.didUpdate")
+
     /// 异步加载（每次呼出可重扫，M1 数据量小可接受；M2 改增量）
     /// 主线程回调；输出 = 扫描结果 + 文件夹组合 + 自定义顺序（tech-design §8.3）
     static func load(completion: (() -> Void)? = nil) {
@@ -40,6 +44,7 @@ enum AppIndex {
                 rawEntries = scanned
                 entries = composed(from: scanned)
                 isLoaded = true
+                NotificationCenter.default.post(name: didUpdateNotification, object: nil)
                 completion?()
             }
         }
@@ -51,6 +56,7 @@ enum AppIndex {
     static func recompose() {
         guard isLoaded, rawEntries.isEmpty == false || entries.isEmpty == false else { return }
         entries = composed(from: rawEntries)
+        NotificationCenter.default.post(name: didUpdateNotification, object: nil)
     }
 
     /// 把扫描结果与 FolderStore / EntryOrder 组合成启动台展示顺序：

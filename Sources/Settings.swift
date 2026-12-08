@@ -91,6 +91,21 @@ enum LayoutModeOption: String, Codable, CaseIterable {
     }
 }
 
+/// 桌面层排列模式（M4，tech-design §8.6：独立于启动台的钉选层排列）
+enum ShelfLayoutOption: String, Codable, CaseIterable {
+    case follow, grid, honeycomb, ring, shelf, sphere
+    var title: String {
+        switch self {
+        case .follow: return "跟随启动台"
+        case .grid: return "经典网格"
+        case .honeycomb: return "蜂窝"
+        case .ring: return "圆盘"
+        case .shelf: return "搁架"
+        case .sphere: return "星球"
+        }
+    }
+}
+
 /// 过渡效果（M3 四种全部可用，tech-design §8.2）
 enum TransitionOption: String, Codable, CaseIterable {
     case veil, zoom, blinds, hush
@@ -115,7 +130,10 @@ struct SettingsSchema: Codable {
     var launchAtLogin: Bool = false
     var tidyOnLaunch: Bool = true
     var menuBarResident: Bool = true
-    var desktopShelfEnabled: Bool = true   // 桌面显示例外总开关（PRD §7.1；关 = 桌面层整体禁用）
+    var desktopShelfEnabled: Bool = true   // 桌面钉选层总开关（PRD §7.1；关 = 桌面层整体禁用）
+    var desktopShelfLayout: ShelfLayoutOption = .follow   // 桌面层排列模式（M4，独立于启动台）
+    var desktopShelfLabels: Bool = false   // 桌面层图标名称标签（默认关，PRD §7.1）
+    var desktopShelfShowAll: Bool = false  // 桌面层显示全部（开 = 免逐个勾选，PRD §7.1）
     var interfaceLanguage: InterfaceLanguage = .system
 
     // 启动台 · 内容
@@ -139,6 +157,36 @@ struct SettingsSchema: Codable {
 
     // 多屏
     var multiScreenMode: MultiScreenMode = .veil
+}
+
+// 向后兼容解码（tech-design 非功能：新增配置键后老版本 JSON 缺键，合成 decode 会整体失败
+// → 用户全部设置被重置。逐键 decodeIfPresent：缺键回落当前默认值，老设置全保留）
+extension SettingsSchema {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init()
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? schemaVersion
+        launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? launchAtLogin
+        tidyOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .tidyOnLaunch) ?? tidyOnLaunch
+        menuBarResident = try c.decodeIfPresent(Bool.self, forKey: .menuBarResident) ?? menuBarResident
+        desktopShelfEnabled = try c.decodeIfPresent(Bool.self, forKey: .desktopShelfEnabled) ?? desktopShelfEnabled
+        desktopShelfLayout = try c.decodeIfPresent(ShelfLayoutOption.self, forKey: .desktopShelfLayout) ?? desktopShelfLayout
+        desktopShelfLabels = try c.decodeIfPresent(Bool.self, forKey: .desktopShelfLabels) ?? desktopShelfLabels
+        desktopShelfShowAll = try c.decodeIfPresent(Bool.self, forKey: .desktopShelfShowAll) ?? desktopShelfShowAll
+        interfaceLanguage = try c.decodeIfPresent(InterfaceLanguage.self, forKey: .interfaceLanguage) ?? interfaceLanguage
+        displayMode = try c.decodeIfPresent(DisplayMode.self, forKey: .displayMode) ?? displayMode
+        layoutMode = try c.decodeIfPresent(LayoutModeOption.self, forKey: .layoutMode) ?? layoutMode
+        transitionEffect = try c.decodeIfPresent(TransitionOption.self, forKey: .transitionEffect) ?? transitionEffect
+        iconSize = try c.decodeIfPresent(IconSizeOption.self, forKey: .iconSize) ?? iconSize
+        backgroundDim = try c.decodeIfPresent(Double.self, forKey: .backgroundDim) ?? backgroundDim
+        backgroundBlur = try c.decodeIfPresent(BackgroundBlurOption.self, forKey: .backgroundBlur) ?? backgroundBlur
+        experimentalIconFlyIn = try c.decodeIfPresent(Bool.self, forKey: .experimentalIconFlyIn) ?? experimentalIconFlyIn
+        launcherKeyCode = try c.decodeIfPresent(Int.self, forKey: .launcherKeyCode) ?? launcherKeyCode
+        launcherModifiers = try c.decodeIfPresent(Int.self, forKey: .launcherModifiers) ?? launcherModifiers
+        tidyKeyCode = try c.decodeIfPresent(Int.self, forKey: .tidyKeyCode) ?? tidyKeyCode
+        tidyModifiers = try c.decodeIfPresent(Int.self, forKey: .tidyModifiers) ?? tidyModifiers
+        multiScreenMode = try c.decodeIfPresent(MultiScreenMode.self, forKey: .multiScreenMode) ?? multiScreenMode
+    }
 }
 
 // MARK: 设置中心
@@ -286,13 +334,14 @@ final class SettingsWindowController: NSWindowController {
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 430),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 500),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "DeskHush 设置"
         window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 520, height: 460)
         window.center()
         self.init(window: window)
         window.contentView = makeTabs()
@@ -318,7 +367,7 @@ final class SettingsWindowController: NSWindowController {
     // MARK: 页签
 
     private func makeTabs() -> NSView {
-        let tabs = NSTabView(frame: NSRect(x: 0, y: 0, width: 460, height: 430))
+        let tabs = NSTabView(frame: NSRect(x: 0, y: 0, width: 520, height: 500))
         tabs.addTabViewItem(tab("通用", build: buildGeneralTab))
         tabs.addTabViewItem(tab("内容", build: buildContentTab))
         tabs.addTabViewItem(tab("外观", build: buildAppearanceTab))
@@ -341,6 +390,28 @@ final class SettingsWindowController: NSWindowController {
         g.columnSpacing = 16
         g.column(at: 0).xPlacement = .trailing
         return g
+    }
+
+    /// 表格内的分组小标题（通栏，占满首列宽度）
+    private func sectionHeader(_ text: String) -> NSTextField {
+        let h = label(text)
+        h.font = .boldSystemFont(ofSize: 11)
+        h.textColor = .secondaryLabelColor
+        return h
+    }
+
+    /// 网格下方的小字说明（三处重复块收敛于此，间距/样式统一）
+    @discardableResult
+    private func note(_ text: String, below anchor: NSView, in container: NSView) -> NSTextField {
+        let n = label(text)
+        n.font = .systemFont(ofSize: 11)
+        n.textColor = .secondaryLabelColor
+        container.addSubview(n)
+        NSLayoutConstraint.activate([
+            n.topAnchor.constraint(equalTo: anchor.bottomAnchor, constant: 16),
+            n.leadingAnchor.constraint(equalTo: anchor.leadingAnchor),
+        ])
+        return n
     }
 
     private func pin(_ view: NSView, into container: NSView, top: CGFloat = 24, leading: CGFloat = 28) {
@@ -375,6 +446,8 @@ final class SettingsWindowController: NSWindowController {
             case "menuBarResident": schema.menuBarResident = on
             case "experimentalIconFlyIn": schema.experimentalIconFlyIn = on
             case "desktopShelfEnabled": schema.desktopShelfEnabled = on
+            case "desktopShelfLabels": schema.desktopShelfLabels = on
+            case "desktopShelfShowAll": schema.desktopShelfShowAll = on
             default: break
             }
         }
@@ -403,23 +476,36 @@ final class SettingsWindowController: NSWindowController {
         launch.action = #selector(launchAtLoginChanged(_:))
         let tidy = switching(title: "启动时自动收拢桌面", keyPath: \.tidyOnLaunch)
         let resident = switching(title: "菜单栏常驻图标", keyPath: \.menuBarResident)
-        let shelf = switching(title: "收拢时保留桌面显示（勾选的文件留在桌面）", keyPath: \.desktopShelfEnabled)
         let lang = popup(
             options: InterfaceLanguage.allCases.map { ($0.title, true) },
             selectedIndex: InterfaceLanguage.allCases.firstIndex(of: SettingsCenter.shared.schema.interfaceLanguage) ?? 0,
             action: #selector(languageChanged(_:))
         )
-        let g = grid(rows: [[label("开机启动"), launch], [label("启动时"), tidy], [label("菜单栏"), resident], [label("桌面显示"), shelf], [label("界面语言"), lang]])
+        // 桌面显示（钉选层）组：总开关 → 显示范围 → 排列 → 名称
+        let shelf = switching(title: "收拢时保留桌面显示（钉选层总开关）", keyPath: \.desktopShelfEnabled)
+        let shelfShowAll = switching(title: "显示全部应用与文件（免逐个勾选）", keyPath: \.desktopShelfShowAll)
+        let shelfLayout = popup(
+            options: ShelfLayoutOption.allCases.map { ($0.title, true) },
+            selectedIndex: ShelfLayoutOption.allCases.firstIndex(of: SettingsCenter.shared.schema.desktopShelfLayout) ?? 0,
+            action: #selector(shelfLayoutChanged(_:))
+        )
+        let shelfLabels = switching(title: "图标下方显示名称（几何排列模式自动忽略）", keyPath: \.desktopShelfLabels)
+        let g = grid(rows: [
+            [sectionHeader("启动与常驻")],
+            [label("开机启动"), launch],
+            [label("启动时"), tidy],
+            [label("菜单栏"), resident],
+            [label("界面语言"), lang],
+            [sectionHeader("桌面显示")],
+            [label("总开关"), shelf],
+            [NSGridCell.emptyContentView, shelfShowAll],
+            [label("排列"), shelfLayout],
+            [label("名称"), shelfLabels],
+        ])
         pin(g, into: container)
 
-        let note = label("「菜单栏常驻」关闭后，重新打开 App 可进入设置。")
-        note.font = .systemFont(ofSize: 11)
-        note.textColor = .secondaryLabelColor
-        container.addSubview(note)
-        NSLayoutConstraint.activate([
-            note.topAnchor.constraint(equalTo: g.bottomAnchor, constant: 18),
-            note.leadingAnchor.constraint(equalTo: g.leadingAnchor),
-        ])
+        let note1 = note("「显示全部」勾选后收拢时桌面层显示所有应用与文件；不勾选则需在启动台右键逐个勾选。", below: g, in: container)
+        note("「菜单栏常驻」关闭后，重新打开 App 可进入设置。", below: note1, in: container)
         return container
     }
 
@@ -431,6 +517,11 @@ final class SettingsWindowController: NSWindowController {
     @objc private func languageChanged(_ sender: NSPopUpButton) {
         let lang = InterfaceLanguage.allCases[sender.indexOfSelectedItem]
         SettingsCenter.shared.update { $0.interfaceLanguage = lang }
+    }
+
+    @objc private func shelfLayoutChanged(_ sender: NSPopUpButton) {
+        let option = ShelfLayoutOption.allCases[sender.indexOfSelectedItem]
+        SettingsCenter.shared.update { $0.desktopShelfLayout = option }
     }
 
     // MARK: 内容
@@ -632,14 +723,7 @@ final class SettingsWindowController: NSWindowController {
             [label("收拢开关热键"), tidy],
         ])
         pin(g, into: container)
-        let note = label("点击后按下新组合键即可录制；Esc 取消。")
-        note.font = .systemFont(ofSize: 11)
-        note.textColor = .secondaryLabelColor
-        container.addSubview(note)
-        NSLayoutConstraint.activate([
-            note.topAnchor.constraint(equalTo: g.bottomAnchor, constant: 18),
-            note.leadingAnchor.constraint(equalTo: g.leadingAnchor),
-        ])
+        note("点击后按下新组合键即可录制；Esc 取消。", below: g, in: container)
         return container
     }
 
@@ -655,14 +739,7 @@ final class SettingsWindowController: NSWindowController {
         )
         let g = grid(rows: [[label("副屏显示"), mode]])
         pin(g, into: container)
-        let note = label("「纯遮罩」= 副屏只盖模糊壁纸；「同步启动台」= 副屏同样显示网格。")
-        note.font = .systemFont(ofSize: 11)
-        note.textColor = .secondaryLabelColor
-        container.addSubview(note)
-        NSLayoutConstraint.activate([
-            note.topAnchor.constraint(equalTo: g.bottomAnchor, constant: 18),
-            note.leadingAnchor.constraint(equalTo: g.leadingAnchor),
-        ])
+        note("「纯遮罩」= 副屏只盖模糊壁纸；「同步启动台」= 副屏同样显示网格。", below: g, in: container)
         return container
     }
 

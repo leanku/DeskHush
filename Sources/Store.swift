@@ -177,6 +177,34 @@ enum DesktopVisibleStore {
     }
 }
 
+// MARK: 桌面层排序（M4，tech-design §8.6：桌面层 Grid 拖拽的独立顺序键，与启动台 entryOrder 互不影响）
+
+enum DesktopShelfOrder {
+
+    private static let storageKey = "desktopShelfOrder"
+    private static let defaults = UserDefaults.standard
+
+    static var keys: [String] {
+        get { defaults.stringArray(forKey: storageKey) ?? [] }
+        set { defaults.set(newValue, forKey: storageKey) }
+    }
+
+    /// 桌面层拖拽落位：交换 entries 中两项后整体写回（GridView 注入 moveOrder 调用）
+    static func move(entries: [Entry], from: Int, to: Int) {
+        guard entries.indices.contains(from), entries.indices.contains(to), from != to else { return }
+        var order = entries.map { $0.hiddenKey }
+        order.swapAt(from, to)
+        keys = order
+    }
+
+    /// 以桌面层顺序重排：order 内的在前，其余按默认顺序追加，取消钉选/卸载条目自动剔除
+    static func applied(to allKeys: [String]) -> [String] {
+        let ordered = keys.filter { allKeys.contains($0) }
+        let rest = allKeys.filter { !keys.contains($0) }
+        return ordered + rest
+    }
+}
+
 // MARK: 文件夹图标合成（2×2 成员小图标 + 圆角白底，对齐 Launchpad 观感）
 
 enum FolderIcon {

@@ -256,10 +256,6 @@ final class TidyController: NSObject {
     private var wallpaperWindows: [NSWindow] = []
     private var refreshTimer: Timer?
     private var observers: [NSObjectProtocol] = []
-    /// 桌面层交互监视器（tech-design §8.6：面板不成为 key，事件经本地监视器接管）
-    private var eventMonitors: [Any] = []
-    /// 桌面层双击判定
-    private var lastShelfClick: (time: TimeInterval, point: NSPoint, key: String)?
     /// 已就绪壁纸窗计数（自检 + 落幕节流用；后台线程递增，锁保护）
     private let readyLock = NSLock()
     private var readyCountValue = 0
@@ -333,7 +329,7 @@ final class TidyController: NSObject {
         PanelController.shared.dismissIfVisible()   // 启动台开着先收
         isTidy = false
         removeObservers()
-        removeShelfMonitors()
+        UsageStore.flush()   // 桌面层双击启动的常用度计数落盘
         let closing = wallpaperWindows
         wallpaperWindows = []
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -367,6 +363,11 @@ final class TidyController: NSObject {
         // 桌面显示条目变动（启动台右键勾选/设置页移除）→ 桌面层即时增删
         observers.append(NotificationCenter.default.addObserver(
             forName: DesktopVisibleStore.changedNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.refreshShelves() })
+        // 应用/文件索引更新（首扫完成、重扫、重组）→ 桌面层刷新
+        // （启动即收拢时索引尚未就绪，桌面层会先空着；此前无此钩子会一直空白）
+        observers.append(NotificationCenter.default.addObserver(
+            forName: AppIndex.didUpdateNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.refreshShelves() })
         // 总开关（PRD §7.1 desktopShelfEnabled）→ 桌面层整体增删
         observers.append(NotificationCenter.default.addObserver(
@@ -411,11 +412,6 @@ final class TidyController: NSObject {
                 existing.forEach { $0.removeFromSuperview() }
             }
         }
-        if enabled {
-            installShelfMonitors()
-        } else {
-            removeShelfMonitors()
-        }
     }
 
     private func refreshWallpapers() {
@@ -445,59 +441,23 @@ final class TidyController: NSObject {
         }
     }
 
-    /// 桌面层事件接管：面板不成为 key（不抢焦点），本地监视器命中图标后处理双击/右键
-    private func installShelfMonitors() {
-        removeShelfMonitors()
-        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            return (self?.handleShelfClick(event) ?? false) ? nil : event   // 命中则消费事件
+    /// 自检/诊断：桌面层装载条目数（各屏取最大）
+    var shelfItemCount: Int {
+        wallpaperWindows.compactMap {
+            $0.contentView?.subviews.compactMap { $0 as? DesktopShelfView }.first?.layoutItemCount
+        }.max() ?? 0
+    }
+    /// 自检/诊断：各屏桌面层视图
+    var shelfDebugViews: [DesktopShelfView] {
+        wallpaperWindows.compactMap {
+            $0.contentView?.subviews.compactMap { $0 as? DesktopShelfView }.first
         }
-        if let monitor { eventMonitors.append(monitor) }
     }
-
-    private func removeShelfMonitors() {
-        eventMonitors.forEach { NSEvent.removeMonitor($0) }
-        eventMonitors = []
-    }
-
-    /// 处理落在桌面层图标上的点击；返回是否已消费
-    private func handleShelfClick(_ event: NSEvent) -> Bool {
-        guard isTidy, let window = event.window,
-              let shelf = window.contentView?.subviews.first(where: { $0 is DesktopShelfView }),
-              let entry = (shelf as? DesktopShelfView)?.entry(at: event.locationInWindow) else { return false }
-
-        if event.type == .rightMouseDown {
-            let menu = NSMenu()
-            let reveal = NSMenuItem(title: "在 Finder 中显示", action: #selector(shelfReveal(_:)), keyEquivalent: "")
-            let restore = NSMenuItem(title: "恢复收起（不在桌面显示）", action: #selector(shelfRestore(_:)), keyEquivalent: "")
-            [reveal, restore].forEach { $0.target = self; $0.representedObject = entry.hiddenKey }
-            menu.addItem(reveal)
-            menu.addItem(restore)
-            NSMenu.popUpContextMenu(menu, with: event, for: shelf)
-            return true
-        }
-
-        // 双击打开（桌面语义：单击不响应）
-        let now = CACurrentMediaTime()
-        if let last = lastShelfClick, last.key == entry.hiddenKey,
-           now - last.time < 0.45, hypot(event.locationInWindow.x - last.point.x, event.locationInWindow.y - last.point.y) < 6 {
-            lastShelfClick = nil
-            NSWorkspace.shared.open(entry.path)
-            return true
-        }
-        lastShelfClick = (now, event.locationInWindow, entry.hiddenKey)
-        return true
-    }
-
-    @objc private func shelfReveal(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String,
-              let entry = AppIndex.entries.first(where: { $0.hiddenKey == key }) else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([entry.path])
-    }
-
-    @objc private func shelfRestore(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        DesktopVisibleStore.remove(key: key)   // 广播触发 refreshShelves
+    /// 自检/诊断：各屏桌面层装载描述
+    var shelfDebugInfo: String {
+        wallpaperWindows.compactMap {
+            $0.contentView?.subviews.compactMap { $0 as? DesktopShelfView }.first?.layoutDebugDescription
+        }.joined(separator: " | ")
     }
 
     private static func makeWallpaperWindow(for screen: NSScreen) -> NSWindow {
@@ -530,61 +490,120 @@ final class WallpaperPanel: NSPanel {
     override var canBecomeKey: Bool { false }
 }
 
-// MARK: - 桌面显示层（tech-design §8.6 DesktopShelf）
-// 收拢时"保持桌面显示"的条目画在壁纸之上：48pt 图标、无名称（tooltip 显示），
-// 双击打开、右键菜单（Finder 显示 / 恢复收起）。位置自屏幕左上角网格排布。
+// MARK: - 桌面钉选层（tech-design §8.6 DesktopShelf，M4 重定义：例外 → 钉选）
+// 收拢时"保持桌面显示"的条目（应用 + 桌面文件）画在壁纸之上，嵌入 LauncherLayout 复用五排列
+// （tech-design §8.7 布局参数化：度量跟随启动台档位 + 单屏不翻页，两端视觉一致）。
+// 交互保持桌面语义：双击打开、右键钉选菜单（GridCell desktop 分支）、Grid 模式可拖拽排序。
 
 final class DesktopShelfView: NSView {
 
-    private enum Const {
-        static let topInset: CGFloat = 60        // 菜单栏下方留白
-        static let edgeInset: CGFloat = 20
-        static let iconSize: CGFloat = 48
-        static let pitchX: CGFloat = 88
-        static let pitchY: CGFloat = 62
-    }
-
-    private(set) var entries: [Entry] = []
+    /// 当前嵌入的排列布局（模式/标签设置变化时重建）
+    private var layoutView: LauncherLayout?
+    /// 上次构建布局的配置（避免无关设置变更触发重建）
+    private var lastConfig: (mode: LayoutModeOption, labels: Bool)?
 
     override var isFlipped: Bool { true }
 
-    /// 收拢时保持桌面显示的条目（从启动台组合结果过滤；文件夹成员不显示）
+    /// 收拢时保持桌面显示的条目：ShowAll 开 = 全部应用与文件；关 = 逐个勾选清单
+    /// （文件夹不参与钉选；M4.1 desktopShelfShowAll，PRD §7.1）
     func refresh() {
-        let visible = Set(DesktopVisibleStore.keys)
-        entries = AppIndex.entries.filter {
-            $0.kind == .desktopFile && $0.folderID == nil && visible.contains($0.hiddenKey)
+        let base = AppIndex.entries.filter {
+            ($0.kind == .app || $0.kind == .desktopFile) && $0.folderID == nil
         }
-        needsLayout = true
+        let pinned: [Entry]
+        if SettingsCenter.shared.schema.desktopShelfShowAll {
+            pinned = base
+        } else {
+            let visible = Set(DesktopVisibleStore.keys)
+            pinned = base.filter { visible.contains($0.hiddenKey) }
+        }
+
+        // 排列解析：follow = 启动台当前模式（tech-design §8.6 desktopShelfLayout）
+        let s = SettingsCenter.shared.schema
+        let mode: LayoutModeOption = s.desktopShelfLayout == .follow
+            ? s.layoutMode
+            : LayoutModeOption(rawValue: s.desktopShelfLayout.rawValue) ?? .grid
+        let labels = s.desktopShelfLabels
+
+        // 排列模式或标签开关变了 → 重建布局实例（度量注入桌面语境）
+        if layoutView == nil || lastConfig.map({ $0.mode != mode || $0.labels != labels }) ?? true {
+            layoutView?.removeFromSuperview()
+            let view = Self.makeLayout(mode)
+            view.context = .desktop
+            view.metrics = .desktop(labels: labels)
+            view.frame = bounds
+            view.autoresizingMask = [.width, .height]
+            addSubview(view)
+            layoutView = view
+            lastConfig = (mode, labels)
+        }
+
+        // Grid 模式按桌面层独立顺序键重排（tech-design §8.6 desktopShelfOrder）；
+        // 几何排列（蜂窝/圆盘/星球）由布局内部按常用度排序，Shelf 保持输入顺序
+        let ordered: [Entry]
+        if let grid = layoutView as? GridView {
+            ordered = DesktopShelfOrder.applied(to: pinned.map { $0.hiddenKey })
+                .compactMap { key in pinned.first { $0.hiddenKey == key } }
+            grid.moveOrder = { DesktopShelfOrder.move(entries: $0, from: $1, to: $2) }
+            grid.onOrderChanged = { [weak self] in self?.refresh() }
+        } else {
+            ordered = pinned
+        }
+        layoutView?.onActivate = { entry in
+            NSWorkspace.shared.open(entry.path)
+            UsageStore.increment(key: entry.hiddenKey)
+        }
+        layoutView?.update(entries: ordered)
+
+        // 关键：update 只标记 needsLayout，实际布局要等窗口的更新周期（事件驱动）。
+        // 壁纸窗是无事件、非 key 的常驻面板，可能永远等不到布局轮次 → 格子停留在
+        // frame = .zero，肉眼不可见（自检因 RunLoop 高频活动而掩盖了此问题）。
+        // 此处显式立即布局，不依赖窗口事件。
+        layoutView?.layoutSubtreeIfNeeded()
+
+        // 临时诊断：桌面层渲染排查（定位后移除）
+        let cells = (layoutView as? LauncherLayout)?.visibleCells ?? []
+        let sample = cells.prefix(2).map { c -> String in
+            let f = c.frame
+            return "f=(\(f.origin.x.rounded()),\(f.origin.y.rounded()),\(f.width.rounded()),\(f.height.rounded())) h=\(c.isHidden) a=\(c.alphaValue) w=\(c.window != nil)"
+        }.joined(separator: " ; ")
+        let line = "[\(Int(Date().timeIntervalSince1970))] items=\(ordered.count) showAll=\(s.desktopShelfShowAll) loaded=\(AppIndex.isLoaded) shelfBounds=\(bounds) layoutBounds=\(layoutView?.bounds.size ?? .zero) shelfHidden=\(isHidden) shelfAlpha=\(alphaValue) winAlpha=\(window?.alphaValue ?? -1) cells=\(cells.count) sample=[\(sample)]\n"
+        let diagPath = "/tmp/deskhush_shelf_diag.log"
+        if FileHandle(forWritingAtPath: diagPath) == nil {
+            try? "".write(toFile: diagPath, atomically: true, encoding: .utf8)
+        }
+        if let h = FileHandle(forWritingAtPath: diagPath) {
+            try? h.seekToEnd()
+            try? h.write(line.data(using: .utf8)!)
+            h.closeFile()
+        }
+    }
+
+    /// 自检/诊断：当前装载条目数
+    var layoutItemCount: Int { layoutView?.itemCount ?? 0 }
+    /// 自检/诊断：布局视图本体（像素级诊断用）
+    var layoutViewForDebug: NSView? { layoutView }
+    /// 自检/诊断：模式、布局类型与装载情况
+    var layoutDebugDescription: String {
+        let cfg = lastConfig.map { "\($0.mode.rawValue) labels=\($0.labels)" } ?? "nil"
+        return "cfg=\(cfg) type=\(String(describing: type(of: layoutView))) items=\(layoutItemCount)"
+    }
+
+    /// 与 Panel 同款工厂（启动台/桌面层共用布局实现，tech-design §8.7）
+    private static func makeLayout(_ mode: LayoutModeOption) -> LauncherLayout {
+        let view: LauncherLayout
+        switch mode {
+        case .grid: view = GridView(frame: .zero)
+        case .honeycomb: view = HoneycombView(frame: .zero)
+        case .ring: view = RingView(frame: .zero)
+        case .shelf: view = ShelfView(frame: .zero)
+        case .sphere: view = SphereView(frame: .zero)
+        }
+        return view
     }
 
     override func layout() {
         super.layout()
-        subviews.forEach { $0.removeFromSuperview() }
-        guard bounds.width > Const.pitchX, bounds.height > Const.topInset else { return }
-        let rows = max(1, Int((bounds.height - Const.topInset - Const.edgeInset) / Const.pitchY))
-        for (i, entry) in entries.enumerated() {
-            let col = CGFloat(i / rows), row = CGFloat(i % rows)
-            let cell = GridCell(entry: entry)
-            cell.applyMetrics(
-                cellWidth: Const.iconSize + 8, cellHeight: Const.iconSize + 8, iconSize: Const.iconSize
-            )
-            cell.frame.origin = NSPoint(
-                x: Const.edgeInset + col * Const.pitchX,
-                y: Const.topInset + row * Const.pitchY
-            )
-            cell.setLabel(hidden: true)
-            cell.setSelected(false)
-            cell.toolTip = entry.name
-            addSubview(cell)
-        }
-    }
-
-    /// 命中检测（窗口坐标 → 图标）
-    func entry(at pointInWindow: NSPoint) -> Entry? {
-        let p = convert(pointInWindow, from: nil)
-        for cell in subviews.compactMap({ $0 as? GridCell }) where NSPointInRect(p, cell.frame) {
-            return cell.entry
-        }
-        return nil
+        layoutView?.frame = bounds
     }
 }
