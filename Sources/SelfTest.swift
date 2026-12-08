@@ -140,6 +140,33 @@ enum SelfTest {
             }
             assert(overflowOK, "桌面超量条目（100 项）收缩后全部落在屏幕边界内")
 
+            // M5 桌面动效（tech-design §8.8）：状态机全路径 + 强度档单调 + 默认值
+            let motion = DesktopMotionEngine(layoutProvider: { nil })
+            assert(!SettingsCenter.shared.schema.desktopMotionEnabled
+                   && SettingsCenter.shared.schema.desktopMotionIntensity == .medium,
+                   "桌面动效默认关/中档")
+            motion.enabledOverride = true   // 状态机迁移测试用注入值，不触真实设置
+            motion.step(mouseMoved: false, dt: 0)
+            assert(motion.state == .active, "动效状态机：鼠标活动即 active")
+            motion.step(mouseMoved: false, dt: 11)
+            assert(motion.state == .idle, "动效状态机：鼠标空闲 10s 降频 idle")
+            motion.step(mouseMoved: false, dt: 60)
+            assert(motion.state == .suspended, "动效状态机：鼠标空闲 60s 暂停")
+            motion.step(mouseMoved: true, dt: 0)
+            assert(motion.state == .active, "动效状态机：鼠标恢复即回 active")
+            motion.enabledOverride = false
+            motion.step(mouseMoved: true, dt: 0)
+            assert(motion.state == .suspended, "动效状态机：总开关关闭即暂停")
+            motion.enabledOverride = true
+            motion.step(mouseMoved: true, dt: 0)
+            assert(motion.state == .active, "动效状态机：开关恢复即回 active")
+            let lp = MotionIntensity.light.motionParams
+            let mp = MotionIntensity.medium.motionParams
+            let sp = MotionIntensity.strong.motionParams
+            assert(mp.amp == 3 && mp.radius == 200, "强度档参数映射（中档）")
+            assert(lp.amp < mp.amp && mp.amp < sp.amp && lp.force < mp.force && mp.force < sp.force,
+                   "强度档幅度/力度单调递增")
+
             assert(tidy.state == .normal, "启动时处于 normal 态")
 
             tidy.tidyOn()

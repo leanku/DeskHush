@@ -91,9 +91,28 @@ enum LayoutModeOption: String, Codable, CaseIterable {
     }
 }
 
+/// 桌面动效强度（M5，PRD §7.1 三档：映射漂浮幅度与扰动力度）
+enum MotionIntensity: String, Codable, CaseIterable {
+    case light, medium, strong
+    var title: String {
+        switch self {
+        case .light: return "轻"
+        case .medium: return "中"
+        case .strong: return "强"
+        }
+    }
+    /// 幅度参数（tech-design §8.8）：呼吸幅度 px / 呼吸缩放 / 扰动半径 pt / 扰动力 px/s²
+    var motionParams: (amp: CGFloat, breath: CGFloat, radius: CGFloat, force: CGFloat) {
+        switch self {
+        case .light: return (2, 0.010, 140, 350)
+        case .medium: return (3, 0.015, 200, 600)
+        case .strong: return (5, 0.025, 260, 1000)
+        }
+    }
+}
+
 /// 桌面层排列模式（M4，tech-design §8.6：独立于启动台的钉选层排列）
-enum ShelfLayoutOption: String, Codable, CaseIterable {
-    case follow, grid, honeycomb, ring, shelf, sphere
+enum ShelfLayoutOption: String, Codable, CaseIterable {    case follow, grid, honeycomb, ring, shelf, sphere
     var title: String {
         switch self {
         case .follow: return "跟随启动台"
@@ -134,6 +153,8 @@ struct SettingsSchema: Codable {
     var desktopShelfLayout: ShelfLayoutOption = .follow   // 桌面层排列模式（M4，独立于启动台）
     var desktopShelfLabels: Bool = false   // 桌面层图标名称标签（默认关，PRD §7.1）
     var desktopShelfShowAll: Bool = false  // 桌面层显示全部（开 = 免逐个勾选，PRD §7.1）
+    var desktopMotionEnabled: Bool = false   // 桌面动效总开关（M5，默认关，功耗优先，PRD §4）
+    var desktopMotionIntensity: MotionIntensity = .medium   // 动效强度三档（默认中）
     var interfaceLanguage: InterfaceLanguage = .system
 
     // 启动台 · 内容
@@ -173,6 +194,8 @@ extension SettingsSchema {
         desktopShelfLayout = try c.decodeIfPresent(ShelfLayoutOption.self, forKey: .desktopShelfLayout) ?? desktopShelfLayout
         desktopShelfLabels = try c.decodeIfPresent(Bool.self, forKey: .desktopShelfLabels) ?? desktopShelfLabels
         desktopShelfShowAll = try c.decodeIfPresent(Bool.self, forKey: .desktopShelfShowAll) ?? desktopShelfShowAll
+        desktopMotionEnabled = try c.decodeIfPresent(Bool.self, forKey: .desktopMotionEnabled) ?? desktopMotionEnabled
+        desktopMotionIntensity = try c.decodeIfPresent(MotionIntensity.self, forKey: .desktopMotionIntensity) ?? desktopMotionIntensity
         interfaceLanguage = try c.decodeIfPresent(InterfaceLanguage.self, forKey: .interfaceLanguage) ?? interfaceLanguage
         displayMode = try c.decodeIfPresent(DisplayMode.self, forKey: .displayMode) ?? displayMode
         layoutMode = try c.decodeIfPresent(LayoutModeOption.self, forKey: .layoutMode) ?? layoutMode
@@ -448,6 +471,7 @@ final class SettingsWindowController: NSWindowController {
             case "desktopShelfEnabled": schema.desktopShelfEnabled = on
             case "desktopShelfLabels": schema.desktopShelfLabels = on
             case "desktopShelfShowAll": schema.desktopShelfShowAll = on
+            case "desktopMotionEnabled": schema.desktopMotionEnabled = on
             default: break
             }
         }
@@ -490,6 +514,12 @@ final class SettingsWindowController: NSWindowController {
             action: #selector(shelfLayoutChanged(_:))
         )
         let shelfLabels = switching(title: "图标下方显示名称（几何排列模式自动忽略）", keyPath: \.desktopShelfLabels)
+        let motion = switching(title: "桌面动效（呼吸漂浮 / 鼠标扰动 / 启动飞出）", keyPath: \.desktopMotionEnabled)
+        let motionIntensity = popup(
+            options: MotionIntensity.allCases.map { ($0.title, true) },
+            selectedIndex: MotionIntensity.allCases.firstIndex(of: SettingsCenter.shared.schema.desktopMotionIntensity) ?? 1,
+            action: #selector(motionIntensityChanged(_:))
+        )
         let g = grid(rows: [
             [sectionHeader("启动与常驻")],
             [label("开机启动"), launch],
@@ -501,6 +531,8 @@ final class SettingsWindowController: NSWindowController {
             [NSGridCell.emptyContentView, shelfShowAll],
             [label("排列"), shelfLayout],
             [label("名称"), shelfLabels],
+            [label("动效"), motion],
+            [NSGridCell.emptyContentView, motionIntensity],
         ])
         pin(g, into: container)
 
@@ -517,6 +549,11 @@ final class SettingsWindowController: NSWindowController {
     @objc private func languageChanged(_ sender: NSPopUpButton) {
         let lang = InterfaceLanguage.allCases[sender.indexOfSelectedItem]
         SettingsCenter.shared.update { $0.interfaceLanguage = lang }
+    }
+
+    @objc private func motionIntensityChanged(_ sender: NSPopUpButton) {
+        let v = MotionIntensity.allCases[sender.indexOfSelectedItem]
+        SettingsCenter.shared.update { $0.desktopMotionIntensity = v }
     }
 
     @objc private func shelfLayoutChanged(_ sender: NSPopUpButton) {

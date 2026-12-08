@@ -501,8 +501,15 @@ final class DesktopShelfView: NSView {
     private var layoutView: LauncherLayout?
     /// 上次构建布局的配置（避免无关设置变更触发重建）
     private var lastConfig: (mode: LayoutModeOption, labels: Bool)?
+    /// 桌面动效引擎（M5，tech-design §8.8；生命周期跟随本视图上/下屏）
+    private lazy var motion = DesktopMotionEngine { [weak self] in self?.layoutView }
 
     override var isFlipped: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { motion.start() } else { motion.stop() }
+    }
 
     /// 收拢时保持桌面显示的条目：ShowAll 开 = 全部应用与文件；关 = 逐个勾选清单
     /// （文件夹不参与钉选；M4.1 desktopShelfShowAll，PRD §7.1）
@@ -549,9 +556,17 @@ final class DesktopShelfView: NSView {
         } else {
             ordered = pinned
         }
-        layoutView?.onActivate = { entry in
-            NSWorkspace.shared.open(entry.path)
-            UsageStore.increment(key: entry.hiddenKey)
+        layoutView?.onActivate = { [weak self] entry in
+            let launch = {
+                NSWorkspace.shared.open(entry.path)
+                UsageStore.increment(key: entry.hiddenKey)
+            }
+            // 桌面动效开启时：格子飞向屏幕中心淡出，动画完成才真正启动（tech-design §8.8）
+            if SettingsCenter.shared.schema.desktopMotionEnabled, let self {
+                self.motion.flyOut(entry: entry, activate: launch)
+            } else {
+                launch()
+            }
         }
         layoutView?.update(entries: ordered)
 
@@ -562,7 +577,7 @@ final class DesktopShelfView: NSView {
         layoutView?.layoutSubtreeIfNeeded()
 
         // 临时诊断：桌面层渲染排查（定位后移除）
-        let cells = (layoutView as? LauncherLayout)?.visibleCells ?? []
+        let cells = layoutView?.visibleCells ?? []
         let sample = cells.prefix(2).map { c -> String in
             let f = c.frame
             return "f=(\(f.origin.x.rounded()),\(f.origin.y.rounded()),\(f.width.rounded()),\(f.height.rounded())) h=\(c.isHidden) a=\(c.alphaValue) w=\(c.window != nil)"
@@ -573,8 +588,8 @@ final class DesktopShelfView: NSView {
             try? "".write(toFile: diagPath, atomically: true, encoding: .utf8)
         }
         if let h = FileHandle(forWritingAtPath: diagPath) {
-            try? h.seekToEnd()
-            try? h.write(line.data(using: .utf8)!)
+            _ = try? h.seekToEnd()
+            h.write(line.data(using: .utf8)!)
             h.closeFile()
         }
     }
