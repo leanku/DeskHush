@@ -32,8 +32,8 @@ project.lock.json
 # Logs
 *.log
 
-# Local working data (WorkBuddy project memory, machine-only)
-.workbuddy/
+#
+.work*
 
-# Internal docs (PRD / tech design / style guides) — kept in a separate local git repo, never published
+#
 internal/
