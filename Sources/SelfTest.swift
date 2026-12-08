@@ -1,0 +1,90 @@
+import AppKit
+
+/// M0 无人值守自检（--self-test 启动）：收拢 → 启动台 → 收回启动台 → 还原桌面。
+/// 全部通过打印 `SELF-TEST PASS` 并 exit(0)；任一失败打印 `SELF-TEST FAIL` 并 exit(1)。
+enum SelfTest {
+
+    private enum Const {
+        static let launchSettle: TimeInterval = 0.4
+        static let animSettle: TimeInterval = 0.6
+    }
+
+    static func run() {
+        let tidy = TidyController.shared
+        let panel = PanelController.shared
+        var failures: [String] = []
+
+        func assert(_ condition: Bool, _ name: String) {
+            print(condition ? "  ✓ \(name)" : "  ✗ \(name)")
+            if !condition { failures.append(name) }
+        }
+
+        // 轮询等待索引加载完成（首次扫描 /Applications 可能需要数秒）
+        func pollIndex(retries: Int, done: @escaping () -> Void) {
+            if AppIndex.isLoaded || retries <= 0 {
+                done()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    pollIndex(retries: retries - 1, done: done)
+                }
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + Const.launchSettle) {
+            print("DeskHush 自检（屏幕数：\(NSScreen.screens.count)）")
+
+            assert(tidy.state == .normal, "启动时处于 normal 态")
+
+            tidy.tidyOn()
+            DispatchQueue.main.asyncAfter(deadline: .now() + Const.animSettle) {
+                assert(tidy.isTidy, "收拢开关生效")
+                assert(tidy.wallpaperWindowCount == NSScreen.screens.count, "每块屏一个壁纸覆盖窗")
+                assert(tidy.state == .tidy, "收拢后处于 tidy 态")
+                assert(tidy.readyWallpaperCount == NSScreen.screens.count, "壁纸画面全部就绪（含兜底）")
+
+                panel.toggleHush()
+                pollIndex(retries: 15) {
+                    assert(AppIndex.isLoaded && AppIndex.entries.count > 0, "应用/桌面文件枚举非空（\(AppIndex.entries.count) 项）")
+                    assert(panel.itemCount > 0, "启动台网格有内容（\(panel.itemCount) 项）")
+                    assert(panel.gridWidth > 0, "网格视图宽度已铺开（\(Int(panel.gridWidth))pt）")
+                    assert(panel.gridPageCount >= 1, "分页计算正常（\(panel.gridPageCount) 页）")
+                    let finderHit = SearchEngine.filter(AppIndex.entries, query: "finder").first
+                    assert(finderHit != nil, "英文搜索命中（finder）")
+                    // 拼音断言要环境无关：本地化名可能是中文（中文系统）或英文（英文系统）
+                    let cjkEntry = AppIndex.entries.first { e in
+                        e.name.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+                    }
+                    let pinyinOK: Bool
+                    if let cjkEntry {
+                        let initials = SearchEngine.pinyin(for: cjkEntry.name).initials
+                        pinyinOK = initials.isEmpty ? true : (SearchEngine.filter(AppIndex.entries, query: initials).first != nil)
+                    } else {
+                        pinyinOK = SearchEngine.pinyin(for: "系统设置").initials == "xtsz"
+                    }
+                    assert(pinyinOK, "拼音/首字母搜索可用")
+                    assert(panel.isVisible && panel.panelCount == NSScreen.screens.count, "启动台呼出且每屏一层")
+                    assert(tidy.state == .launcher, "全局状态进入 launcher")
+
+                    panel.toggleHush()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Const.animSettle) {
+                        assert(!panel.isVisible && panel.panelCount == 0, "启动台收起且窗口移除")
+                        assert(tidy.state == .tidy, "收起启动台后回到 tidy 态（桌面保持收拢）")
+
+                        tidy.toggleTidy()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + Const.animSettle) {
+                            assert(!tidy.isTidy && tidy.wallpaperWindowCount == 0, "还原桌面且壁纸窗移除")
+                            assert(tidy.state == .normal, "回到 normal 态")
+                            if failures.isEmpty {
+                                print("SELF-TEST PASS")
+                                exit(0)
+                            } else {
+                                print("SELF-TEST FAIL: \(failures.joined(separator: "; "))")
+                                exit(1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
