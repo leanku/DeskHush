@@ -224,10 +224,13 @@ enum SelfTest {
                             let sample = cells.prefix(3).map { "f=\($0.frame) hidden=\($0.isHidden) a=\($0.alphaValue)" }
                             print("  [diag] cells=\(cells.count) shelfFrame=\(shelf.frame) layoutFrame=\(grid.frame) inWindow=\(grid.window != nil) windowAlpha=\(shelf.window?.alphaValue ?? -1)")
                             sample.forEach { print("  [diag]   \($0)") }
-                            let visibleOK = cells.count == baseCount && cells.allSatisfy {
-                                $0.frame.width > 1 && !$0.isHidden && $0.alphaValue > 0.99 && $0.window != nil
+                            // M4.3 起桌面层与启动台同模式：Grid 翻页（visibleCells=第一页），
+                            // 几何布局（蜂窝/圆盘/星球）不翻页且 alpha 随焦点衰减——只校验装载与排布有效性
+                            let total = grid.itemCount
+                            let visibleOK = total == baseCount && !cells.isEmpty && cells.allSatisfy {
+                                $0.frame.width > 1 && $0.window != nil
                             }
-                            assert(visibleOK, "显示全部：桌面层格子实际可见可点（cells=\(cells.count)）")
+                            assert(visibleOK, "显示全部：桌面层装载 \(total)/应有 \(baseCount)，可见 \(cells.count)（跟随启动台模式）")
                         } else {
                             assert(false, "显示全部：找不到桌面层或布局视图")
                         }

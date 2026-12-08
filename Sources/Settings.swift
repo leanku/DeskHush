@@ -151,7 +151,7 @@ struct SettingsSchema: Codable {
     var menuBarResident: Bool = true
     var desktopShelfEnabled: Bool = true   // 桌面钉选层总开关（PRD §7.1；关 = 桌面层整体禁用）
     var desktopShelfLayout: ShelfLayoutOption = .follow   // 桌面层排列模式（M4，独立于启动台）
-    var desktopShelfLabels: Bool = false   // 桌面层图标名称标签（默认关，PRD §7.1）
+    var desktopShelfLabels: Bool = true    // 桌面层名称标签（M4.3 默认开，与启动台观感一致；PRD §7.1）
     var desktopShelfShowAll: Bool = false  // 桌面层显示全部（开 = 免逐个勾选，PRD §7.1）
     var desktopMotionEnabled: Bool = false   // 桌面动效总开关（M5，默认关，功耗优先，PRD §4）
     var desktopMotionIntensity: MotionIntensity = .medium   // 动效强度三档（默认中）
@@ -357,14 +357,14 @@ final class SettingsWindowController: NSWindowController {
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 700),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "DeskHush 设置"
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 520, height: 460)
+        window.minSize = NSSize(width: 560, height: 690)
         window.center()
         self.init(window: window)
         window.contentView = makeTabs()
@@ -390,12 +390,11 @@ final class SettingsWindowController: NSWindowController {
     // MARK: 页签
 
     private func makeTabs() -> NSView {
-        let tabs = NSTabView(frame: NSRect(x: 0, y: 0, width: 520, height: 500))
+        let tabs = NSTabView(frame: NSRect(x: 0, y: 0, width: 560, height: 700))
         tabs.addTabViewItem(tab("通用", build: buildGeneralTab))
-        tabs.addTabViewItem(tab("内容", build: buildContentTab))
-        tabs.addTabViewItem(tab("外观", build: buildAppearanceTab))
+        tabs.addTabViewItem(tab("桌面", build: buildDesktopTab))
+        tabs.addTabViewItem(tab("启动台", build: buildLauncherTab))
         tabs.addTabViewItem(tab("快捷键", build: buildHotkeysTab))
-        tabs.addTabViewItem(tab("多屏", build: buildMultiScreenTab))
         return tabs
     }
 
@@ -406,49 +405,113 @@ final class SettingsWindowController: NSWindowController {
         return item
     }
 
-    private func grid(rows: [[NSView]]) -> NSGridView {
-        let g = NSGridView(views: rows.map { $0 })
-        g.translatesAutoresizingMaskIntoConstraints = false
-        g.rowSpacing = 14
-        g.columnSpacing = 16
-        g.column(at: 0).xPlacement = .trailing
-        return g
-    }
+    // MARK: 行结构（M4.6 重排：标题+副说明左侧堆叠左对齐，控件统一右对齐；tech-design §8.9）
 
-    /// 表格内的分组小标题（通栏，占满首列宽度）
-    private func sectionHeader(_ text: String) -> NSTextField {
+    /// 分组小标题（自带上下留白）
+    private func sectionHeader(_ text: String) -> NSView {
+        let wrap = NSView()
         let h = label(text)
         h.font = .boldSystemFont(ofSize: 11)
         h.textColor = .secondaryLabelColor
-        return h
+        h.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(h)
+        NSLayoutConstraint.activate([
+            h.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 4),
+            h.trailingAnchor.constraint(lessThanOrEqualTo: wrap.trailingAnchor, constant: -4),
+            h.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 14),
+            h.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -4),
+        ])
+        return wrap
     }
 
-    /// 网格下方的小字说明（三处重复块收敛于此，间距/样式统一）
-    @discardableResult
-    private func note(_ text: String, below anchor: NSView, in container: NSView) -> NSTextField {
+    /// 行间 0.5px 分隔线
+    private func separator() -> NSView {
+        let box = NSBox()
+        box.boxType = .separator
+        return box
+    }
+
+    /// 标准设置行：左侧「主标题 + 灰色副说明」堆叠（左对齐），右侧控件 trailing 对齐
+    private func formRow(title: String, subtitle: String? = nil, control: NSView) -> NSView {
+        let row = NSView()
+        let titleField = label(title)
+        titleField.font = .systemFont(ofSize: 13)
+        titleField.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(titleField)
+        var bottom: NSLayoutYAxisAnchor = titleField.bottomAnchor
+        if let subtitle {
+            let sub = label(subtitle)
+            sub.font = .systemFont(ofSize: 11)
+            sub.textColor = .secondaryLabelColor
+            sub.lineBreakMode = .byWordWrapping
+            sub.maximumNumberOfLines = 2
+            sub.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(sub)
+            NSLayoutConstraint.activate([
+                sub.leadingAnchor.constraint(equalTo: titleField.leadingAnchor),
+                sub.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 2),
+                sub.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor, constant: -200),
+            ])
+            bottom = sub.bottomAnchor
+        }
+        row.addSubview(control)
+        control.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            titleField.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 4),
+            titleField.topAnchor.constraint(equalTo: row.topAnchor, constant: 7),
+            control.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -4),
+            control.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            control.leadingAnchor.constraint(greaterThanOrEqualTo: titleField.trailingAnchor, constant: 12),
+            bottom.constraint(equalTo: row.bottomAnchor, constant: -7),
+            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+        ])
+        return row
+    }
+
+    /// 页面底部小字说明（自动换行，随内容流动）
+    private func footerNote(_ text: String) -> NSView {
+        let wrap = NSView()
         let n = label(text)
         n.font = .systemFont(ofSize: 11)
         n.textColor = .secondaryLabelColor
-        container.addSubview(n)
+        n.lineBreakMode = .byWordWrapping
+        n.maximumNumberOfLines = 0
+        n.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(n)
         NSLayoutConstraint.activate([
-            n.topAnchor.constraint(equalTo: anchor.bottomAnchor, constant: 16),
-            n.leadingAnchor.constraint(equalTo: anchor.leadingAnchor),
+            n.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 4),
+            n.trailingAnchor.constraint(lessThanOrEqualTo: wrap.trailingAnchor, constant: -4),
+            n.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 14),
+            n.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
         ])
-        return n
+        return wrap
     }
 
-    private func pin(_ view: NSView, into container: NSView, top: CGFloat = 24, leading: CGFloat = 28) {
-        container.addSubview(view)
-        NSLayoutConstraint.activate([
-            view.topAnchor.constraint(equalTo: container.topAnchor, constant: top),
-            view.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: leading),
-            view.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -leading),
-        ])
+    /// 把行序列垂直串联（元素自带留白，间距 0），水平与容器边距对齐
+    private func pinStack(_ views: [NSView], into container: NSView, top: CGFloat = 16) {
+        var previous: NSView?
+        for view in views {
+            container.addSubview(view)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 24),
+                view.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -24),
+            ])
+            if let p = previous {
+                view.topAnchor.constraint(equalTo: p.bottomAnchor).isActive = true
+            } else {
+                view.topAnchor.constraint(equalTo: container.topAnchor, constant: top).isActive = true
+            }
+            previous = view
+        }
     }
 
     private func label(_ text: String) -> NSTextField {
         NSTextField(labelWithString: text)
     }
+
+    // 开关 → keyPath 的关联对象键（keyPath 对象可挂 objc 关联引用）
+    private static var switchKeyPathKey: UInt8 = 0
 
     private func switching(title: String, keyPath: WritableKeyPath<SettingsSchema, Bool>, action: (() -> Void)? = nil) -> NSButton {
         let button = NSButton(checkboxWithTitle: title, target: nil, action: nil)
@@ -456,25 +519,18 @@ final class SettingsWindowController: NSWindowController {
         button.state = SettingsCenter.shared.schema[keyPath: keyPath] ? .on : .off
         button.target = self
         button.action = #selector(toggleChanged(_:))
-        button.identifier = NSUserInterfaceItemIdentifier(keyPath._kvcKeyPathString ?? "")
+        // 注意：不能用 keyPath._kvcKeyPathString 做 identifier——SettingsSchema 是纯 Swift
+        // struct，该属性对 struct 恒返回 nil，identifier 恒为空 → toggleChanged 永远匹配不到
+        // case（M2~M4.2 所有布尔开关静默失效的根因）。改为直接挂 keyPath 对象。
+        objc_setAssociatedObject(button, &Self.switchKeyPathKey, keyPath, .OBJC_ASSOCIATION_RETAIN)
         return button
     }
 
     @objc private func toggleChanged(_ sender: NSButton) {
-        guard let key = sender.identifier?.rawValue else { return }
+        guard let keyPath = objc_getAssociatedObject(sender, &Self.switchKeyPathKey)
+                as? WritableKeyPath<SettingsSchema, Bool> else { return }
         let on = sender.state == .on
-        SettingsCenter.shared.update { schema in
-            switch key {
-            case "tidyOnLaunch": schema.tidyOnLaunch = on
-            case "menuBarResident": schema.menuBarResident = on
-            case "experimentalIconFlyIn": schema.experimentalIconFlyIn = on
-            case "desktopShelfEnabled": schema.desktopShelfEnabled = on
-            case "desktopShelfLabels": schema.desktopShelfLabels = on
-            case "desktopShelfShowAll": schema.desktopShelfShowAll = on
-            case "desktopMotionEnabled": schema.desktopMotionEnabled = on
-            default: break
-            }
-        }
+        SettingsCenter.shared.update { $0[keyPath: keyPath] = on }
     }
 
     private func popup(options: [(String, Bool)], selectedIndex: Int, action: Selector) -> NSPopUpButton {
@@ -491,53 +547,70 @@ final class SettingsWindowController: NSWindowController {
         return popup
     }
 
-    // MARK: 通用
+    // MARK: 通用（M4.6：启动常驻 + 语言 + 多屏并入）
 
     private func buildGeneralTab() -> NSView {
         let container = NSView()
-        let launch = switching(title: "开机启动（登录时自动运行）", keyPath: \.launchAtLogin)
+        let launch = switching(title: "", keyPath: \.launchAtLogin)
         launch.target = self
         launch.action = #selector(launchAtLoginChanged(_:))
-        let tidy = switching(title: "启动时自动收拢桌面", keyPath: \.tidyOnLaunch)
-        let resident = switching(title: "菜单栏常驻图标", keyPath: \.menuBarResident)
+        let tidy = switching(title: "", keyPath: \.tidyOnLaunch)
+        let resident = switching(title: "", keyPath: \.menuBarResident)
         let lang = popup(
             options: InterfaceLanguage.allCases.map { ($0.title, true) },
             selectedIndex: InterfaceLanguage.allCases.firstIndex(of: SettingsCenter.shared.schema.interfaceLanguage) ?? 0,
             action: #selector(languageChanged(_:))
         )
-        // 桌面显示（钉选层）组：总开关 → 显示范围 → 排列 → 名称
-        let shelf = switching(title: "收拢时保留桌面显示（钉选层总开关）", keyPath: \.desktopShelfEnabled)
-        let shelfShowAll = switching(title: "显示全部应用与文件（免逐个勾选）", keyPath: \.desktopShelfShowAll)
+        let multi = popup(
+            options: MultiScreenMode.allCases.map { ($0.title, true) },
+            selectedIndex: MultiScreenMode.allCases.firstIndex(of: SettingsCenter.shared.schema.multiScreenMode) ?? 0,
+            action: #selector(multiScreenChanged(_:))
+        )
+        pinStack([
+            formRow(title: "开机启动", subtitle: "登录时自动运行 DeskHush", control: launch),
+            separator(),
+            formRow(title: "启动时收拢", subtitle: "打开 App（含开机自启）后直接进入收拢状态", control: tidy),
+            separator(),
+            formRow(title: "菜单栏图标", subtitle: "关闭后仅靠热键操作；重新打开 App 可回到设置", control: resident),
+            separator(),
+            formRow(title: "界面语言", subtitle: "菜单栏菜单与设置窗口的语言", control: lang),
+            separator(),
+            formRow(title: "副屏显示", subtitle: "副屏盖模糊遮罩，或同步显示完整启动台", control: multi),
+        ], into: container)
+        return container
+    }
+
+    // MARK: 桌面（M4.6：钉选层 + 动效归位独立页签，原挤在通用页的「桌面显示」组整体迁入）
+
+    private func buildDesktopTab() -> NSView {
+        let container = NSView()
+        let shelf = switching(title: "", keyPath: \.desktopShelfEnabled)
+        let shelfShowAll = switching(title: "", keyPath: \.desktopShelfShowAll)
         let shelfLayout = popup(
             options: ShelfLayoutOption.allCases.map { ($0.title, true) },
             selectedIndex: ShelfLayoutOption.allCases.firstIndex(of: SettingsCenter.shared.schema.desktopShelfLayout) ?? 0,
             action: #selector(shelfLayoutChanged(_:))
         )
-        let shelfLabels = switching(title: "图标下方显示名称（几何排列模式自动忽略）", keyPath: \.desktopShelfLabels)
-        let motion = switching(title: "桌面动效（呼吸漂浮 / 鼠标扰动 / 启动飞出）", keyPath: \.desktopMotionEnabled)
+        let shelfLabels = switching(title: "", keyPath: \.desktopShelfLabels)
+        let motion = switching(title: "", keyPath: \.desktopMotionEnabled)
         let motionIntensity = popup(
             options: MotionIntensity.allCases.map { ($0.title, true) },
             selectedIndex: MotionIntensity.allCases.firstIndex(of: SettingsCenter.shared.schema.desktopMotionIntensity) ?? 1,
             action: #selector(motionIntensityChanged(_:))
         )
-        let g = grid(rows: [
-            [sectionHeader("启动与常驻")],
-            [label("开机启动"), launch],
-            [label("启动时"), tidy],
-            [label("菜单栏"), resident],
-            [label("界面语言"), lang],
-            [sectionHeader("桌面显示")],
-            [label("总开关"), shelf],
-            [NSGridCell.emptyContentView, shelfShowAll],
-            [label("排列"), shelfLayout],
-            [label("名称"), shelfLabels],
-            [label("动效"), motion],
-            [NSGridCell.emptyContentView, motionIntensity],
-        ])
-        pin(g, into: container)
-
-        let note1 = note("「显示全部」勾选后收拢时桌面层显示所有应用与文件；不勾选则需在启动台右键逐个勾选。", below: g, in: container)
-        note("「菜单栏常驻」关闭后，重新打开 App 可进入设置。", below: note1, in: container)
+        pinStack([
+            formRow(title: "收拢时保留桌面显示", subtitle: "开 = 收拢时保留的条目显示在桌面层；关 = 桌面层整体禁用", control: shelf),
+            separator(),
+            formRow(title: "显示全部应用与文件", subtitle: "开 = 桌面层显示全部，免逐个勾选；关 = 按启动台右键勾选的清单显示", control: shelfShowAll),
+            separator(),
+            formRow(title: "排列", subtitle: "默认实时跟随启动台的排列模式", control: shelfLayout),
+            separator(),
+            formRow(title: "显示名称", subtitle: "图标下方显示名称标签（几何排列自动忽略）", control: shelfLabels),
+            separator(),
+            formRow(title: "桌面动效", subtitle: "呼吸漂浮 · 鼠标扰动 · 双击飞出；空闲或被遮挡时自动暂停省电", control: motion),
+            separator(),
+            formRow(title: "动效强度", subtitle: "仅在桌面动效开启时生效", control: motionIntensity),
+        ], into: container)
         return container
     }
 
@@ -561,19 +634,44 @@ final class SettingsWindowController: NSWindowController {
         SettingsCenter.shared.update { $0.desktopShelfLayout = option }
     }
 
-    // MARK: 内容
+    // MARK: 启动台（M4.6：原「内容」+「外观」两页合并）
 
-    private func buildContentTab() -> NSView {
+    private func buildLauncherTab() -> NSView {
         let container = NSView()
+        let s = SettingsCenter.shared.schema
         let mode = popup(
             options: DisplayMode.allCases.map { ($0.title, true) },
-            selectedIndex: DisplayMode.allCases.firstIndex(of: SettingsCenter.shared.schema.displayMode) ?? 0,
+            selectedIndex: DisplayMode.allCases.firstIndex(of: s.displayMode) ?? 0,
             action: #selector(displayModeChanged(_:))
         )
+        let layout = popup(
+            options: LayoutModeOption.allCases.map { ($0.title, true) },
+            selectedIndex: LayoutModeOption.allCases.firstIndex(of: s.layoutMode) ?? 0,
+            action: #selector(layoutModeChanged(_:))
+        )
+        let transition = popup(
+            options: TransitionOption.allCases.map { ($0.title, true) },
+            selectedIndex: TransitionOption.allCases.firstIndex(of: s.transitionEffect) ?? 0,
+            action: #selector(transitionChanged(_:))
+        )
+        let iconSize = popup(
+            options: IconSizeOption.allCases.map { ($0.title, true) },
+            selectedIndex: IconSizeOption.allCases.firstIndex(of: s.iconSize) ?? 1,
+            action: #selector(iconSizeChanged(_:))
+        )
+        let dim = NSSlider(value: s.backgroundDim, minValue: 0, maxValue: 0.40, target: self, action: #selector(dimChanged(_:)))
+        dim.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        let blur = popup(
+            options: BackgroundBlurOption.allCases.map { ($0.title, true) },
+            selectedIndex: BackgroundBlurOption.allCases.firstIndex(of: s.backgroundBlur) ?? 1,
+            action: #selector(blurChanged(_:))
+        )
+        let flyIn = switching(title: "", keyPath: \.experimentalIconFlyIn)
         let rescan = NSButton(title: "重新扫描", target: self, action: #selector(rescanClicked(_:)))
         rescan.bezelStyle = .rounded
         rescanButton = rescan
 
+        // 已隐藏条目列表
         let hiddenLabel = label("已隐藏条目（双击恢复）：")
         let table = NSTableView()
         table.headerView = nil
@@ -588,22 +686,10 @@ final class SettingsWindowController: NSWindowController {
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.heightAnchor.constraint(equalToConstant: 130).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: 100).isActive = true
         hiddenTable = table
 
-        let g = grid(rows: [[label("显示模式"), mode], [label("扫描"), rescan]])
-        pin(g, into: container)
-        container.addSubview(hiddenLabel)
-        container.addSubview(scroll)
-        NSLayoutConstraint.activate([
-            hiddenLabel.topAnchor.constraint(equalTo: g.bottomAnchor, constant: 22),
-            hiddenLabel.leadingAnchor.constraint(equalTo: g.leadingAnchor),
-            scroll.topAnchor.constraint(equalTo: hiddenLabel.bottomAnchor, constant: 8),
-            scroll.leadingAnchor.constraint(equalTo: g.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -28),
-        ])
-
-        // 桌面显示条目（tech-design §8.6：收拢时保持桌面显示的列表，双击恢复收起）
+        // 桌面显示条目列表（tech-design §8.6：收拢时保持桌面显示的列表，双击恢复收起）
         let desktopLabel = label("桌面显示条目（收拢时保持可见，双击恢复收起）：")
         let desktopTable = NSTableView()
         desktopTable.headerView = nil
@@ -617,18 +703,31 @@ final class SettingsWindowController: NSWindowController {
         desktopScroll.hasVerticalScroller = true
         desktopScroll.borderType = .bezelBorder
         desktopScroll.translatesAutoresizingMaskIntoConstraints = false
-        desktopScroll.heightAnchor.constraint(equalToConstant: 130).isActive = true
+        desktopScroll.heightAnchor.constraint(equalToConstant: 100).isActive = true
         self.desktopTable = desktopTable
 
-        container.addSubview(desktopLabel)
-        container.addSubview(desktopScroll)
-        NSLayoutConstraint.activate([
-            desktopLabel.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 22),
-            desktopLabel.leadingAnchor.constraint(equalTo: g.leadingAnchor),
-            desktopScroll.topAnchor.constraint(equalTo: desktopLabel.bottomAnchor, constant: 8),
-            desktopScroll.leadingAnchor.constraint(equalTo: g.leadingAnchor),
-            desktopScroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -28),
-        ])
+        pinStack([
+            sectionHeader("显示与外观"),
+            formRow(title: "显示模式", subtitle: "决定启动台网格与搜索范围", control: mode),
+            separator(),
+            formRow(title: "排列模式", control: layout),
+            separator(),
+            formRow(title: "过渡效果", subtitle: "系统开启「减少动效」时自动退化", control: transition),
+            separator(),
+            formRow(title: "图标大小", control: iconSize),
+            separator(),
+            formRow(title: "背景压暗", control: dim),
+            separator(),
+            formRow(title: "背景模糊", subtitle: "壁纸高斯模糊半径（轻 / 中 / 重）", control: blur),
+            separator(),
+            formRow(title: "图标飞入", subtitle: "实验性：呼出时图标从屏缘飞入落位", control: flyIn),
+            sectionHeader("条目管理"),
+            formRow(title: "重新扫描", subtitle: "立即重扫应用与桌面文件", control: rescan),
+            hiddenLabel,
+            scroll,
+            desktopLabel,
+            desktopScroll,
+        ], into: container)
         refreshLists()
         return container
     }
@@ -685,43 +784,18 @@ final class SettingsWindowController: NSWindowController {
         refreshHiddenTable()
     }
 
-    // MARK: 外观
+    // MARK: 快捷键
 
-    private func buildAppearanceTab() -> NSView {
+    private func buildHotkeysTab() -> NSView {
         let container = NSView()
-        let s = SettingsCenter.shared.schema
-        let layout = popup(
-            options: LayoutModeOption.allCases.map { ($0.title, true) },
-            selectedIndex: LayoutModeOption.allCases.firstIndex(of: s.layoutMode) ?? 0,
-            action: #selector(layoutModeChanged(_:))
-        )
-        let transition = popup(
-            options: TransitionOption.allCases.map { ($0.title, true) },
-            selectedIndex: TransitionOption.allCases.firstIndex(of: s.transitionEffect) ?? 0,
-            action: #selector(transitionChanged(_:))
-        )
-        let iconSize = popup(
-            options: IconSizeOption.allCases.map { ($0.title, true) },
-            selectedIndex: IconSizeOption.allCases.firstIndex(of: s.iconSize) ?? 1,
-            action: #selector(iconSizeChanged(_:))
-        )
-        let dim = NSSlider(value: s.backgroundDim, minValue: 0, maxValue: 0.40, target: self, action: #selector(dimChanged(_:)))
-        dim.widthAnchor.constraint(equalToConstant: 180).isActive = true
-        let blur = popup(
-            options: BackgroundBlurOption.allCases.map { ($0.title, true) },
-            selectedIndex: BackgroundBlurOption.allCases.firstIndex(of: s.backgroundBlur) ?? 1,
-            action: #selector(blurChanged(_:))
-        )
-        let flyIn = switching(title: "图标飞入动效（呼出时图标从屏缘飞入落位）", keyPath: \.experimentalIconFlyIn)
-        let g = grid(rows: [
-            [label("排列模式"), layout],
-            [label("过渡效果"), transition],
-            [label("图标大小"), iconSize],
-            [label("背景压暗"), dim],
-            [label("背景模糊"), blur],
-            [label("实验性"), flyIn],
-        ])
-        pin(g, into: container)
+        let launcher = RecordKeyView(role: .launcher)
+        let tidy = RecordKeyView(role: .tidy)
+        pinStack([
+            formRow(title: "启动台热键", subtitle: "呼出 / 收起启动台", control: launcher),
+            separator(),
+            formRow(title: "收拢开关热键", subtitle: "收起或展开桌面", control: tidy),
+            footerNote("点击录制框后按下新组合键即可录入；按 Esc 取消；不允许无修饰键的单键。"),
+        ], into: container)
         return container
     }
 
@@ -749,36 +823,7 @@ final class SettingsWindowController: NSWindowController {
         SettingsCenter.shared.update { $0.backgroundBlur = blur }
     }
 
-    // MARK: 快捷键
-
-    private func buildHotkeysTab() -> NSView {
-        let container = NSView()
-        let launcher = RecordKeyView(role: .launcher)
-        let tidy = RecordKeyView(role: .tidy)
-        let g = grid(rows: [
-            [label("启动台热键"), launcher],
-            [label("收拢开关热键"), tidy],
-        ])
-        pin(g, into: container)
-        note("点击后按下新组合键即可录制；Esc 取消。", below: g, in: container)
-        return container
-    }
-
-    // MARK: 多屏
-
-    private func buildMultiScreenTab() -> NSView {
-        let container = NSView()
-        let s = SettingsCenter.shared.schema
-        let mode = popup(
-            options: MultiScreenMode.allCases.map { ($0.title, true) },
-            selectedIndex: MultiScreenMode.allCases.firstIndex(of: s.multiScreenMode) ?? 0,
-            action: #selector(multiScreenChanged(_:))
-        )
-        let g = grid(rows: [[label("副屏显示"), mode]])
-        pin(g, into: container)
-        note("「纯遮罩」= 副屏只盖模糊壁纸；「同步启动台」= 副屏同样显示网格。", below: g, in: container)
-        return container
-    }
+    // MARK: 多屏（M4.6：页签删除，副屏显示并入通用页）
 
     @objc private func multiScreenChanged(_ sender: NSPopUpButton) {
         let mode = MultiScreenMode.allCases[sender.indexOfSelectedItem]

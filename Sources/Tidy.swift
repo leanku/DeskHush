@@ -575,23 +575,6 @@ final class DesktopShelfView: NSView {
         // frame = .zero，肉眼不可见（自检因 RunLoop 高频活动而掩盖了此问题）。
         // 此处显式立即布局，不依赖窗口事件。
         layoutView?.layoutSubtreeIfNeeded()
-
-        // 临时诊断：桌面层渲染排查（定位后移除）
-        let cells = layoutView?.visibleCells ?? []
-        let sample = cells.prefix(2).map { c -> String in
-            let f = c.frame
-            return "f=(\(f.origin.x.rounded()),\(f.origin.y.rounded()),\(f.width.rounded()),\(f.height.rounded())) h=\(c.isHidden) a=\(c.alphaValue) w=\(c.window != nil)"
-        }.joined(separator: " ; ")
-        let line = "[\(Int(Date().timeIntervalSince1970))] items=\(ordered.count) showAll=\(s.desktopShelfShowAll) loaded=\(AppIndex.isLoaded) shelfBounds=\(bounds) layoutBounds=\(layoutView?.bounds.size ?? .zero) shelfHidden=\(isHidden) shelfAlpha=\(alphaValue) winAlpha=\(window?.alphaValue ?? -1) cells=\(cells.count) sample=[\(sample)]\n"
-        let diagPath = "/tmp/deskhush_shelf_diag.log"
-        if FileHandle(forWritingAtPath: diagPath) == nil {
-            try? "".write(toFile: diagPath, atomically: true, encoding: .utf8)
-        }
-        if let h = FileHandle(forWritingAtPath: diagPath) {
-            _ = try? h.seekToEnd()
-            h.write(line.data(using: .utf8)!)
-            h.closeFile()
-        }
     }
 
     /// 自检/诊断：当前装载条目数

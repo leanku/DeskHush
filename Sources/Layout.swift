@@ -45,8 +45,9 @@ struct LayoutMetrics {
 
     static let launcher = LayoutMetrics(iconSize: nil)
     /// 桌面层度量：图标档位跟随启动台设置（视觉一致，用户实测反馈），单屏不翻页
+    /// 桌面层度量（M4.3 起与启动台完全同款：翻页开启、图标全尺寸、名称默认显示——用户决策"交互与视觉对齐"）
     static func desktop(labels: Bool) -> LayoutMetrics {
-        LayoutMetrics(iconSize: nil, pagingEnabled: false, showLabels: labels)
+        LayoutMetrics(iconSize: nil, pagingEnabled: true, showLabels: labels)
     }
 }
 
@@ -191,7 +192,8 @@ final class GridView: NSView, LauncherLayout {
         cells = entries.map { GridCell(entry: $0) }
         cells.forEach { $0.cellContext = context; addSubview($0) }
         pageIndex = min(pageIndex, pageCount - 1)
-        selectedIndex = entries.isEmpty ? nil : pageIndex * pageCapacity
+        // 桌面语境不自动选中首格（桌面常驻，白晕常亮很突兀）；单击时再选中（M4.3 对齐启动台交互）
+        selectedIndex = (entries.isEmpty || context == .desktop) ? nil : pageIndex * pageCapacity
         rebuildDots()
         refreshAll()
         needsLayout = true
@@ -429,8 +431,13 @@ final class GridView: NSView, LauncherLayout {
         }
         guard !didDrag else { return }
         if context == .desktop {
-            // 桌面语义（M4）：单击不响应，双击打开（450ms 内同条目近距二次点击）
+            // 桌面语义（M4.3 对齐启动台交互）：单击选中（放大+白晕），双击打开（450ms 内同条目近距二次点击）
             if let entry = pressEntry, let p = pressPoint {
+                if let idx = cells.firstIndex(where: { !$0.isHidden && $0.entry.hiddenKey == entry.hiddenKey }),
+                   selectedIndex != idx {
+                    selectedIndex = idx
+                    cells.forEach { $0.setSelected($0.entry.hiddenKey == entry.hiddenKey) }
+                }
                 let now = CACurrentMediaTime()
                 if let last = lastDesktopClick, last.key == entry.hiddenKey,
                    now - last.time < 0.45, hypot(p.x - last.point.x, p.y - last.point.y) < 6 {
