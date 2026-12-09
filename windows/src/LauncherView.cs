@@ -125,6 +125,10 @@ namespace DeskHush
             AppIndex.Changed += OnIndexChanged;
             Closed += (_, _) => { Settings.Changed -= OnSettingsChanged; AppIndex.Changed -= OnIndexChanged; };
 
+            // 过渡入场：首帧渲染完成（布局坐标就绪）后按设置播放（对齐 Mac Panel show 效果层）
+            ContentRendered += (_, _) =>
+                Transitions.Show(Settings.Current.TransitionEffect, (FrameworkElement)Content!, layout?.VisibleCells);
+
             Loaded += (_, _) =>
             {
                 search.Focus();
@@ -201,6 +205,35 @@ namespace DeskHush
             };
             layout.ActivateRequested += OnActivate;
             host.Content = layout.Root;
+        }
+
+        bool closeStarted;
+
+        /// <summary>
+        /// 过渡退场：播完 Hide 动画再真关窗（对齐 Mac 整层淡出/反向动画）。
+        /// 防重入：退场动画期间再次退出直接忽略（窗口即将关闭）；窗口已被外力关闭则直接补关。
+        /// </summary>
+        public void CloseWithTransition()
+        {
+            if (closeStarted) return;
+            closeStarted = true;
+            if (!IsLoaded)
+            {
+                try { Close(); } catch { /* 已关 */ }
+                return;
+            }
+            try
+            {
+                Transitions.Hide(Settings.Current.TransitionEffect, (FrameworkElement)Content!, layout?.VisibleCells, () =>
+                {
+                    try { Close(); } catch (Exception ex) { CrashLog.Write("启动台过渡关闭", ex); }
+                });
+            }
+            catch (Exception ex)
+            {
+                CrashLog.Write("启动台过渡退场", ex);
+                try { Close(); } catch { }
+            }
         }
 
         void Rebuild()

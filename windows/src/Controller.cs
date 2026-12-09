@@ -83,7 +83,7 @@ namespace DeskHush
             var win = launcher;
             launcher = null;
             State = backToTidy ? AppState.Tidy : AppState.Normal;   // 先置位再 Close，避免 Closed 回调递归
-            if (win != null) win.Close();
+            if (win != null) win.CloseWithTransition();   // 播退场动画后真关（过渡效果切片）
             if (!backToTidy) overlay.HideTidy();
         }
 

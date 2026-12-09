@@ -301,6 +301,13 @@ namespace DeskHush
                 && LauncherModel.NormalizeLayoutMode(null) == "grid"
                 && LauncherModel.NormalizeLayoutMode("bogus") == "grid");
 
+            Check("过渡效果解析", Transitions.Normalize("zoom") == "zoom"
+                && Transitions.Normalize("blinds") == "blinds"
+                && Transitions.Normalize("hush") == "hush"
+                && Transitions.Normalize("veil") == "veil"
+                && Transitions.Normalize(null) == "veil"
+                && Transitions.Normalize("bogus") == "veil");
+
             Settings.ResetForTest();
             var probe = Settings.Current;
             Check("图标档位·默认中", probe.LauncherIconSize == 112);

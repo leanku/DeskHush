@@ -83,6 +83,17 @@ namespace DeskHush
                 Save(x => x.LayoutMode = (string)((ComboBoxItem)layoutMode.SelectedItem).Tag!);
             root.Children.Add(Field("排列", layoutMode));
 
+            var transition = new ComboBox { MinWidth = 120 };
+            foreach (var (label, val) in new[] { ("面纱", "veil"), ("纵深", "zoom"), ("折叠", "blinds"), ("屏息", "hush") })
+                transition.Items.Add(new ComboBoxItem { Content = label, Tag = val });
+            transition.SelectedIndex = Transitions.Normalize(s.TransitionEffect) switch
+            {
+                "zoom" => 1, "blinds" => 2, "hush" => 3, _ => 0,
+            };
+            transition.SelectionChanged += (_, _) =>
+                Save(x => x.TransitionEffect = (string)((ComboBoxItem)transition.SelectedItem).Tag!);
+            root.Children.Add(Field("过渡", transition));
+
             var iconSize = new ComboBox { MinWidth = 120 };
             foreach (var (label, val) in new[] { ("小", "small"), ("中", "medium"), ("大", "large") })
                 iconSize.Items.Add(new ComboBoxItem { Content = label, Tag = val });

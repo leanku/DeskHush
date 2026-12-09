@@ -25,6 +25,8 @@ namespace DeskHush
         void ActivateSelected();
         /// <summary>搜索命中转正面（星球专用；其余 no-op）。</summary>
         void FocusEntry(int index);
+        /// <summary>当前可见格子（过渡效果的作用对象；网格 = 当前页）。</summary>
+        IReadOnlyList<FrameworkElement> VisibleCells { get; }
         event Action<IndexEntry>? ActivateRequested;
     }
 
@@ -52,6 +54,14 @@ namespace DeskHush
             Background = Brushes.Transparent;
             Cursor = Cursors.Hand;
             RenderTransformOrigin = new Point(0.5, 0.5);
+
+            // 变换合成：layoutScale 由 Apply()（布局/选中态）驱动，transScale/transMove 由过渡效果
+            // （Transitions.cs）驱动，互不覆盖——蜂窝/圆环/搁架 Step() 每帧调 Apply，过渡动画
+            // 若直接写 RenderTransform 会被布局覆写打架
+            layoutScale = new ScaleTransform(1, 1);
+            transScale = new ScaleTransform(1, 1);
+            transMove = new TranslateTransform();
+            RenderTransform = new TransformGroup { Children = { layoutScale, transScale, transMove } };
 
             var img = new Image
             {
@@ -100,11 +110,31 @@ namespace DeskHush
         Point downAt;
         bool pressed;
 
+        readonly ScaleTransform layoutScale, transScale;
+        readonly TranslateTransform transMove;
+        double lastOpacity = 1;
+
+        /// <summary>过渡效果专用透明度（0~1），与布局透明度相乘合成——Apply 每帧写 Opacity，
+        /// 过渡若直接改 Opacity 会被缓动布局覆写。</summary>
+        public static readonly DependencyProperty TransitionOpacityProperty = DependencyProperty.Register(
+            nameof(TransitionOpacity), typeof(double), typeof(LayoutCell),
+            new FrameworkPropertyMetadata(1.0, (d, _) => ((LayoutCell)d).UpdateOpacity()));
+        public double TransitionOpacity { get => (double)GetValue(TransitionOpacityProperty); set => SetValue(TransitionOpacityProperty, value); }
+
+        /// <summary>过渡效果专用缩放变换（Transitions 直接 BeginAnimation 其 ScaleX/Y）。</summary>
+        public ScaleTransform TransitionScale => transScale;
+        /// <summary>过渡效果专用平移变换（Transitions 直接 BeginAnimation 其 X/Y）。</summary>
+        public TranslateTransform TransitionMove => transMove;
+
+        void UpdateOpacity() => Opacity = lastOpacity * TransitionOpacity;
+
         /// <summary>一次应用布局结果：缩放 / 透明度 / 名称可见性 / 选中态。</summary>
         public void Apply(double scale, double opacity, bool showLabel, bool selected)
         {
-            RenderTransform = Math.Abs(scale - 1) < 0.002 ? null : new ScaleTransform(scale, scale);
-            Opacity = opacity;
+            layoutScale.ScaleX = scale;
+            layoutScale.ScaleY = scale;
+            lastOpacity = opacity;
+            UpdateOpacity();
             // 名称显示 = 布局语义 + 全局开关（showAppNames，设置即时生效）
             Label.Visibility = showLabel && Settings.Current.ShowAppNames ? Visibility.Visible : Visibility.Collapsed;
             Background = selected ? SelectedBg : Brushes.Transparent;
@@ -126,6 +156,7 @@ namespace DeskHush
 
         public abstract string ModeName { get; }
         public FrameworkElement Root => this;
+        public IReadOnlyList<FrameworkElement> VisibleCells => Cells;
         public event Action<IndexEntry>? ActivateRequested;
 
         protected AnimLayout()
@@ -443,6 +474,7 @@ namespace DeskHush
             if (shown.Count > 0) Select(index);
         }
 
+        public IReadOnlyList<FrameworkElement> VisibleCells => cells;
         public void Dispose() { /* 无帧驱动 */ }
     }
 
