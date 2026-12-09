@@ -21,11 +21,13 @@ namespace DeskHush
         public bool TidyOnLaunch { get; set; } = true;
         public bool MenuBarResident { get; set; } = true;
 
-        // 桌面显示（Windows 版 M6 暂缓，键位先对齐）
+        // 桌面显示（钉选层 + 动效，键位对齐 Mac desktopShelf*/desktopMotion*）
         public bool DesktopShelfEnabled { get; set; } = true;
         public string DesktopShelfLayout { get; set; } = "follow";
         public bool DesktopShelfLabels { get; set; } = true;
         public bool DesktopShelfShowAll { get; set; } = false;
+        public bool DesktopMotionEnabled { get; set; } = false;        // 桌面动效总开关（默认关）
+        public string DesktopMotionIntensity { get; set; } = "medium"; // light / medium / strong
 
         // 启动台 · 内容
         public string DisplayMode { get; set; } = "all";
@@ -110,6 +112,8 @@ namespace DeskHush
                     DesktopShelfLayout = Str("desktopShelfLayout", defaults.DesktopShelfLayout),
                     DesktopShelfLabels = Bool("desktopShelfLabels", defaults.DesktopShelfLabels),
                     DesktopShelfShowAll = Bool("desktopShelfShowAll", defaults.DesktopShelfShowAll),
+                    DesktopMotionEnabled = Bool("desktopMotionEnabled", defaults.DesktopMotionEnabled),
+                    DesktopMotionIntensity = Str("desktopMotionIntensity", defaults.DesktopMotionIntensity),
                     DisplayMode = Str("displayMode", defaults.DisplayMode),
                     HideNoShortcutApps = Bool("hideNoShortcutApps", defaults.HideNoShortcutApps),
                     ShowAppNames = Bool("showAppNames", defaults.ShowAppNames),

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Windows;
 using System.Windows.Controls;
 
 namespace DeskHush
@@ -16,6 +17,22 @@ namespace DeskHush
     {
         ILauncherLayout? layout;
         (string mode, bool labels)? lastConfig;
+        readonly DesktopMotionEngine motion;
+
+        public DesktopShelfHost()
+        {
+            // 动效引擎：坐标基准 = 本宿主，格子实时取自当前布局（跟随重建）
+            motion = new DesktopMotionEngine(this, () => layout?.VisibleCells);
+        }
+
+        /// <summary>附加遮挡判定（遮罩窗注入：前台全屏他进程窗口覆盖本屏）。</summary>
+        public Func<bool>? MotionExtraOcclusion { set => motion.ExtraOcclusion = value; }
+
+        /// <summary>上屏：启动动效驱动（遮罩窗可见时调用；重复调用无害）。</summary>
+        public void OnShown() => motion.Start();
+
+        /// <summary>下屏：完全停止动效（停帧订阅 + 复位变换）。</summary>
+        public void OnHidden() => motion.Stop();
 
         /// <summary>数据装配 + 布局重建（设置/索引/钉选清单变更时调用；UI 线程）。</summary>
         public void Refresh()
@@ -62,10 +79,14 @@ namespace DeskHush
                 .Select(e => e!)
                 .ToList();
             layout!.Update(ordered);
+
+            // 数据就绪（格子集合可能已变）：确保动效驱动与物理状态同步
+            motion.Start();
         }
 
         void Clear()
         {
+            motion.Stop();
             if (layout != null)
             {
                 layout.ActivateRequested -= OnActivate;
@@ -76,8 +97,17 @@ namespace DeskHush
             lastConfig = null;
         }
 
-        /// <summary>双击打开：双路启动（对齐 LauncherView.Launch；无启动台撤场语义——遮罩保持）。</summary>
+        /// <summary>双击打开：飞向屏幕中心淡出 → 双路启动（对齐 LauncherView.Launch；遮罩保持，无撤场语义）。</summary>
         void OnActivate(IndexEntry e)
+        {
+            // 飞出动画（§8.8）：找同键格子；找不到/减少动效 → 引擎内直接启动
+            var cell = (layout?.VisibleCells ?? Array.Empty<FrameworkElement>())
+                .OfType<LayoutCell>()
+                .FirstOrDefault(c => c.Entry.Key == e.Key);
+            DesktopMotionEngine.FlyOut(cell, this, () => Launch(e));
+        }
+
+        void Launch(IndexEntry e)
         {
             try
             {

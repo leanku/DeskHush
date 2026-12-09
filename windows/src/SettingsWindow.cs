@@ -184,7 +184,25 @@ namespace DeskHush
             shelfShowAll.Unchecked += (_, _) => Save(x => x.DesktopShelfShowAll = false);
             root.Children.Add(shelfShowAll);
 
-            // ---- 快捷键 ----            root.Children.Add(Section("快捷键"));
+            // 桌面动效（Mac desktopMotion* 两项）：呼吸漂浮 + 鼠标扰动，默认关
+            var motionEnabled = new CheckBox { Content = "桌面动效（呼吸漂浮 / 鼠标扰动）", IsChecked = s.DesktopMotionEnabled, Margin = RowMargin };
+            motionEnabled.Checked += (_, _) => Save(x => x.DesktopMotionEnabled = true);
+            motionEnabled.Unchecked += (_, _) => Save(x => x.DesktopMotionEnabled = false);
+            root.Children.Add(motionEnabled);
+
+            var motionIntensity = new ComboBox { MinWidth = 120 };
+            foreach (var (label, val) in new[] { ("轻", "light"), ("中", "medium"), ("强", "strong") })
+                motionIntensity.Items.Add(new ComboBoxItem { Content = label, Tag = val });
+            motionIntensity.SelectedIndex = s.DesktopMotionIntensity switch
+            {
+                "light" => 0, "strong" => 2, _ => 1,
+            };
+            motionIntensity.SelectionChanged += (_, _) =>
+                Save(x => x.DesktopMotionIntensity = (string)((ComboBoxItem)motionIntensity.SelectedItem).Tag!);
+            root.Children.Add(Field("动效强度", motionIntensity));
+
+            // ---- 快捷键 ----
+            root.Children.Add(Section("快捷键"));
             launcherKeyBox = new HotkeyBox(s.LauncherKeyCode, s.LauncherModifiers);
             launcherKeyBox.Committed += () => Save(x =>
             {

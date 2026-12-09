@@ -213,12 +213,34 @@ namespace DeskHush
             AppIndex.Changed += OnShelfRefresh;
             Settings.Changed += OnShelfRefresh;
             DesktopStore.Changed += OnShelfRefresh;
+            if (Shelf != null)
+            {
+                // 动效：遮挡判定（启动台探针全局 + 前台全屏他进程窗口覆盖本屏）随 1s 轮询重判
+                Shelf.MotionExtraOcclusion = ComputeOccluded;
+                // 上屏启动 / 下屏停止动效驱动（功耗状态机的窗口可见性维度）
+                IsVisibleChanged += (_, e) =>
+                {
+                    if ((bool)e.NewValue) Shelf.OnShown(); else Shelf.OnHidden();
+                };
+            }
             Closed += (_, _) =>
             {
                 AppIndex.Changed -= OnShelfRefresh;
                 Settings.Changed -= OnShelfRefresh;
                 DesktopStore.Changed -= OnShelfRefresh;
+                Shelf?.OnHidden();
             };
+        }
+
+        /// <summary>前台全屏他进程窗口是否覆盖本遮罩窗（物理像素矩形包含判定，对齐 Mac 全屏应用遮挡）。</summary>
+        bool ComputeOccluded()
+        {
+            var fw = Native.GetForegroundWindow();
+            if (fw == IntPtr.Zero || fw == hwnd) return false;
+            Native.GetWindowThreadProcessId(fw, out uint pid);
+            if (pid == (uint)Environment.ProcessId) return false;   // 自家窗口不算遮挡（启动台有独立探针）
+            if (!Native.GetWindowRect(fw, out var r) || !Native.GetWindowRect(hwnd, out var mine)) return false;
+            return r.Left <= mine.Left && r.Top <= mine.Top && r.Right >= mine.Right && r.Bottom >= mine.Bottom;
         }
 
         void OnShelfRefresh()

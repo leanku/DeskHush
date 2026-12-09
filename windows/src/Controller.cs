@@ -28,6 +28,8 @@ namespace DeskHush
         public Controller(Dispatcher dispatcher)
         {
             this.dispatcher = dispatcher;
+            // 桌面动效遮挡探针：启动台盖在桌面上时桌面层暂停动效（tech-design §8.8）
+            DesktopMotionEngine.LauncherVisible = () => State == AppState.Launcher;
             // 遮罩上的退出请求（Esc 兜底）→ 按当前状态撤场
             overlay.TidyExitRequested += () => dispatcher.BeginInvoke(new Action(() =>
             {

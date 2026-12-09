@@ -153,6 +153,9 @@ namespace DeskHush
         public static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+        [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
         // ---- 壁纸路径（注册表之外的兜底：SPI_GETDESKWALLPAPER）----

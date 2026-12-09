@@ -318,6 +318,32 @@ namespace DeskHush
             probe = Settings.Current; probe.IconSize = "medium"; Settings.Save(probe); Settings.ClearCacheForTest();
             Check("图标档位·中", Settings.Current.LauncherIconSize == 112);
 
+            // 桌面动效：强度档映射单调 + 设置键默认/往返 + 状态机全路径（Mac Motion.swift 同构）
+            var (la, _, _, lf) = DesktopMotionEngine.IntensityParams("light");
+            var (ma, _, _, mf) = DesktopMotionEngine.IntensityParams("medium");
+            var (sa, _, _, sf) = DesktopMotionEngine.IntensityParams("strong");
+            Check("动效强度·单调", la < ma && ma < sa && lf < mf && mf < sf);
+            Check("动效强度·未知回落中档", DesktopMotionEngine.IntensityParams("bogus") == DesktopMotionEngine.IntensityParams("medium"));
+            Check("动效键·默认关/中档", Settings.Current.DesktopMotionEnabled == false
+                && Settings.Current.DesktopMotionIntensity == "medium");
+            probe = Settings.Current; probe.DesktopMotionIntensity = "strong"; Settings.Save(probe); Settings.ClearCacheForTest();
+            Check("动效键·往返", Settings.Current.DesktopMotionIntensity == "strong");
+            probe = Settings.Current; probe.DesktopMotionIntensity = "medium"; Settings.Save(probe); Settings.ClearCacheForTest();
+
+            var engine = new DesktopMotionEngine(null, () => Array.Empty<FrameworkElement>(),
+                mouse: () => null, occluded: () => false) { EnabledOverride = true };
+            engine.Step(true, 0);
+            Check("动效状态机·激活", engine.CurrentState == DesktopMotionEngine.MotionState.Active);
+            engine.Step(false, 11);
+            Check("动效状态机·空闲降频", engine.CurrentState == DesktopMotionEngine.MotionState.Idle);
+            engine.Step(false, 60);
+            Check("动效状态机·暂停", engine.CurrentState == DesktopMotionEngine.MotionState.Suspended);
+            engine.Step(true, 0);
+            Check("动效状态机·恢复", engine.CurrentState == DesktopMotionEngine.MotionState.Active);
+            engine.EnabledOverride = false; engine.Step(true, 0);
+            Check("动效状态机·总开关关暂停", engine.CurrentState == DesktopMotionEngine.MotionState.Suspended);
+            engine.Stop();
+
             // 桌面钉选层存储：JSON 往返 / cleanup 剔除失效 / Applied 排序（独立临时目录，不碰真实文件）
             try
             {

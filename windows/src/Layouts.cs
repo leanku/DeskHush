@@ -65,7 +65,9 @@ namespace DeskHush
             layoutScale = new ScaleTransform(1, 1);
             transScale = new ScaleTransform(1, 1);
             transMove = new TranslateTransform();
-            RenderTransform = new TransformGroup { Children = { layoutScale, transScale, transMove } };
+            motionScale = new ScaleTransform(1, 1);
+            motionMove = new TranslateTransform();
+            RenderTransform = new TransformGroup { Children = { layoutScale, transScale, transMove, motionScale, motionMove } };
 
             var img = new Image
             {
@@ -123,6 +125,8 @@ namespace DeskHush
 
         readonly ScaleTransform layoutScale, transScale;
         readonly TranslateTransform transMove;
+        readonly ScaleTransform motionScale;      // 桌面动效：呼吸缩放（DesktopMotionEngine 逐帧驱动）
+        readonly TranslateTransform motionMove;   // 桌面动效：呼吸/扰动位移（同上，与布局/过渡互不干扰）
         double lastOpacity = 1;
 
         /// <summary>过渡效果专用透明度（0~1），与布局透明度相乘合成——Apply 每帧写 Opacity，
@@ -136,6 +140,10 @@ namespace DeskHush
         public ScaleTransform TransitionScale => transScale;
         /// <summary>过渡效果专用平移变换（Transitions 直接 BeginAnimation 其 X/Y）。</summary>
         public TranslateTransform TransitionMove => transMove;
+        /// <summary>桌面动效专用缩放（DesktopMotionEngine 逐帧写，复位写回 1）。</summary>
+        public ScaleTransform MotionScale => motionScale;
+        /// <summary>桌面动效专用平移（呼吸 + 扰动合成，复位写回 0）。</summary>
+        public TranslateTransform MotionMove => motionMove;
 
         void UpdateOpacity() => Opacity = lastOpacity * TransitionOpacity;
 
