@@ -15,26 +15,19 @@ namespace DeskHush
     /// </summary>
     public sealed class OverlayController
     {
-        public sealed class ScreenSnapshot
-        {
-            public int PxW, PxH;             // 物理像素
-            public Wallpaper.Curtain Curtain = new();
-        }
-
         readonly List<Window> windows = new();
         volatile bool visible;
 
         public bool Visible => visible;
 
-        /// <summary>显示收拢遮罩。dipW/dipH 等屏幕信息由调用方（SelfTest/Program）从 MONITORINFO 读出。</summary>
+        /// <summary>显示收拢遮罩：每屏一窗，铺「纯壁纸快照」（只藏图标文件，不模糊不压暗——对齐 Mac 收拢语义）。</summary>
         public void ShowTidy(IReadOnlyList<(int pxW, int pxH, double dipX, double dipY, double dipW, double dipH)> screens)
         {
             if (visible) return;
-            var s = Settings.Current;
             foreach (var sc in screens)
             {
-                var snap = new ScreenSnapshot { PxW = sc.pxW, PxH = sc.pxH };
-                snap.Curtain = Wallpaper.Compose(sc.pxW, sc.pxH, s.BlurRadius, s.BackgroundDim);
+                // 收拢态 = 壁纸原样覆盖（blur=0/dim=0）；模糊+压暗是启动台专属（Mac §7.3 的外观项归启动台）
+                var snap = Wallpaper.Compose(sc.pxW, sc.pxH, blurRadius: 0, dim: 0);
 
                 var win = new Window
                 {
@@ -50,17 +43,17 @@ namespace DeskHush
                     Height = sc.dipH,
                 };
                 // 底图：有快照贴图，没有就纯色
-                if (snap.Curtain.Bitmap != null)
+                if (snap.Bitmap != null)
                 {
                     win.Content = new System.Windows.Controls.Image
                     {
-                        Source = snap.Curtain.Bitmap,
+                        Source = snap.Bitmap,
                         Stretch = System.Windows.Media.Stretch.Fill,
                     };
                 }
                 else
                 {
-                    win.Background = new System.Windows.Media.SolidColorBrush(snap.Curtain.Fallback);
+                    win.Background = new System.Windows.Media.SolidColorBrush(snap.Fallback);
                 }
 
                 win.SourceInitialized += (_, _) => ApplyToolWindowStyles(win);
@@ -107,43 +100,81 @@ namespace DeskHush
             return true;
         }
 
-        /// <summary>自检：读取全部屏幕信息（MONITORINFO + 物理像素）。</summary>
+        /// <summary>自检：读取全部屏幕信息。</summary>
+        /// 逐屏 EnumDisplayMonitors + rcWork（系统算好的工作区，天然避开任务栏）+ GetDpiForMonitor 真实 DPI。
+        /// （上一版用 GetDeviceCaps 估 DPI + SM_* 虚拟屏：PerMonitorV2 感知进程里两者单位不一致，任务栏判断失效——已废弃。）
         public static List<(int pxW, int pxH, double dipX, double dipY, double dipW, double dipH)> ReadScreens()
         {
             var list = new List<(int pxW, int pxH, double dipX, double dipY, double dipW, double dipH)>();
-            // M6.1 简化：按虚拟屏一扇窗（多屏逐屏枚举随 M6.3 网格一起做，tech-design §10.2）
-            int virtW = Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN);
-            int virtH = Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN);
-            int x = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
-            int y = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
-            if (virtW <= 0 || virtH <= 0) { virtW = 1920; virtH = 1080; x = 0; y = 0; }
-            // DPI：主屏比例（GetDpiForMonitor 需要 hMonitor，M6.3 逐屏时接入；先用 GDC 比例近似）
-            double scale = DwmScale();
-            list.Add((pxW: (int)Math.Round(virtW * scale), pxH: (int)Math.Round(virtH * scale),
-                      dipX: x, dipY: y, dipW: virtW, dipH: virtH));
+            collecting = list;
+            try
+            {
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, OnMonitorEnum, IntPtr.Zero);
+            }
+            finally { collecting = null; }
+
+            if (list.Count == 0)
+            {
+                // 枚举失败兜底：按 1080p 全屏（极少走到）
+                list.Add((pxW: 1920, pxH: 1080, dipX: 0, dipY: 0, dipW: 1920, dipH: 1080));
+            }
             return list;
         }
 
-        /// <summary>取主屏 DPI 缩放（GDI 桌面 DC 的逻辑-物理换算，M6.3 换 GetDpiForMonitor 逐屏）。</summary>
-        static double DwmScale()
+        [ThreadStatic] static List<(int pxW, int pxH, double dipX, double dipY, double dipW, double dipH)>? collecting;
+
+        /// <summary>EnumDisplayMonitors 回调（C# 12 lambda 不支持 ref 参数，用静态方法 + 临时收集表）。</summary>
+        static bool OnMonitorEnum(IntPtr hMonitor, IntPtr hdc, ref Native.RECT rect, IntPtr lp)
+        {
+            var list = collecting;
+            if (list == null) return true;
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (!GetMonitorInfo(hMonitor, ref mi)) return true;   // 跳过失败屏
+            double scale = MonitorScale(hMonitor);
+            int pxW = mi.rcWork.Right - mi.rcWork.Left;
+            int pxH = mi.rcWork.Bottom - mi.rcWork.Top;
+            list.Add((
+                pxW: pxW,
+                pxH: pxH,
+                dipX: mi.rcWork.Left / scale,
+                dipY: mi.rcWork.Top / scale,
+                dipW: pxW / scale,
+                dipH: pxH / scale));
+            return true;   // 继续枚举
+        }
+
+        /// <summary>显示器有效 DPI（MDT_EFFECTIVE_DPI）→ 缩放系数。拿不到按 96。</summary>
+        static double MonitorScale(IntPtr hMonitor)
         {
             try
             {
-                IntPtr dc = GetDC(IntPtr.Zero);
-                try
-                {
-                    int logicalW = GetDeviceCaps(dc, 8);    // HORZRES
-                    int physicalW = GetDeviceCaps(dc, 118); // DESKTOPHORZRES
-                    if (logicalW > 0 && physicalW > logicalW) return (double)physicalW / logicalW;
-                }
-                finally { ReleaseDC(IntPtr.Zero, dc); }
+                if (GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, out uint dx, out _) == 0 && dx > 0)
+                    return dx / 96.0;
             }
-            catch { }
+            catch { }   // Win8.1 之前无 shcore 入口
             return 1.0;
         }
 
-        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
-        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-        [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr hdc, int index);
+        const uint MDT_EFFECTIVE_DPI = 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MONITORINFO
+        {
+            public int cbSize;
+            public Native.RECT rcMonitor;
+            public Native.RECT rcWork;
+            public uint dwFlags;
+        }
+
+        delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, ref Native.RECT rect, IntPtr lp);
+
+        [DllImport("user32.dll")]
+        static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr lp);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [DllImport("Shcore.dll")]
+        static extern int GetDpiForMonitor(IntPtr hMonitor, uint dpiType, out uint dpiX, out uint dpiY);
     }
 }

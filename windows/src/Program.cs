@@ -50,16 +50,20 @@ namespace DeskHush
                 };
                 var menu = new System.Windows.Forms.ContextMenuStrip();
                 menu.Items.Add("收拢桌面", null, (_, _) => controller.Dispatcher.BeginInvoke(new Action(() => controller.EnterTidy())));
-                menu.Items.Add("启动台", null, (_, _) => { /* M6.3 */ });
+                menu.Items.Add("启动台", null, (_, _) => controller.Dispatcher.BeginInvoke(new Action(() => controller.EnterLauncher())));
                 menu.Items.Add("设置…", null, (_, _) => { /* M6.4 */ }).Enabled = false;
                 menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
                 menu.Items.Add("退出", null, (_, _) => app.Dispatcher.BeginInvoke(new Action(() => app.Shutdown())));
                 tray.ContextMenuStrip = menu;
-                // 左键单击托盘 = 启动台（M6.3 接线；当前占位：切换收拢）
+                // 左键单击托盘 = 呼出/收起启动台（M6.3）
                 tray.MouseClick += (_, e) =>
                 {
                     if (e.Button == System.Windows.Forms.MouseButtons.Left)
-                        controller.Dispatcher.BeginInvoke(new Action(() => controller.OnHotKey(HotKeys.IdTidy)));
+                        controller.Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            if (controller.State == Controller.AppState.Launcher) controller.ExitLauncher();
+                            else controller.EnterLauncher();
+                        }));
                 };
             }
 
@@ -74,6 +78,9 @@ namespace DeskHush
             {
                 BuildTray();
                 RegisterHotkeys();
+                // M6.2：后台预构建应用索引（枚举 + 图标缓存落盘），M6.3 启动台网格直接消费
+                new Thread(() => { try { AppIndex.Rebuild(); } catch { } })
+                { IsBackground = true, Name = "deskhush-index" }.Start();
                 // 对齐 Mac 语义：tidyOnLaunch → 启动即进入收拢态（延后一拍等窗口环境就绪）
                 if (Settings.Current.TidyOnLaunch)
                     controller.Dispatcher.BeginInvoke(new Action(() => controller.EnterTidy()), DispatcherPriority.ApplicationIdle);

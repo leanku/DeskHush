@@ -68,6 +68,18 @@ namespace DeskHush
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT { public int Left, Top, Right, Bottom; }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE { public int CX, CY; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAP { public int bmType, bmWidth, bmHeight, bmWidthBytes; public ushort bmPlanes, bmBitsPixel; public IntPtr bmBits; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFOHEADER { public uint biSize; public int biWidth, biHeight; public ushort biPlanes, biBitCount; public uint biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter; public uint biClrUsed, biClrImportant; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFO { public BITMAPINFOHEADER biHeader; public uint biColors; }
+
         [DllImport("user32.dll", EntryPoint = "GetMessageW")]
         public static extern int GetMessage(out MSG msg, IntPtr hWnd, uint minFilter, uint maxFilter);
 

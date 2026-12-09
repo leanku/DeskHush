@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Windows;
@@ -29,6 +31,8 @@ namespace DeskHush
                     CheckWallpaper();
                     CheckOverlayAndState();
                     CheckHotkeys();
+                    CheckAppIndex();
+                    CheckLauncherModel();
                 }
                 catch (Exception ex) { failure = ex; }
             });
@@ -147,6 +151,63 @@ namespace DeskHush
             { passCount++; Line($"  ⚠ {name} 跳过——热键已被其他进程占用（1409，常见于 DeskHush 实例正在运行；退出后重跑自检可全量验证）"); }
             else
             { failCount++; Line($"  ✗ {name}（{label}，Win32 错误码 {err}）"); }
+        }
+
+        // 5. 应用索引（M6.2）：枚举/清洗/图标缓存/落盘往返
+        static void CheckAppIndex()
+        {
+            Line("[5] 应用索引");
+            // 清洗规则（纯逻辑，先于枚举）
+            Check("清洗·卸载命中", !AppIndex.GoodName("Uninstall Chrome") && !AppIndex.GoodName("XX 卸载程序"));
+            Check("清洗·帮助与网页壳", !AppIndex.GoodName("帮助") && !AppIndex.GoodName("Feedback Hub") && !AppIndex.GoodName("官网.url"));
+            Check("清洗·正常名放行", AppIndex.GoodName("记事本") && AppIndex.GoodName("Visual Studio Code"));
+
+            var (entries, diag) = AppIndex.Rebuild(s => Line("      · " + s));
+            _ = diag;
+
+            Check("枚举数 > 0", entries.Count > 0, $"{entries.Count} 条");
+            Check("全条目通过清洗", entries.All(e => AppIndex.GoodName(e.Name)));
+
+            var (cached, extracted, failed) = AppIndex.LastIconStats;
+            Check("图标缓存落盘", extracted + cached > 0 && File.Exists(entries.FirstOrDefault(e => e.IconPath.Length > 0)?.IconPath ?? ""),
+                $"缓存 {cached}/提取 {extracted}/失败 {failed}");
+
+            // 二次重建：全部走缓存（增量刷新核心断言）
+            var (entries2, _) = AppIndex.Rebuild();
+            var s2 = AppIndex.LastIconStats;
+            Check("二次重建全缓存", entries2.Count == entries.Count && s2.Extracted == 0 && s2.Cached == entries2.Count,
+                $"第二次：缓存 {s2.Cached}/提取 {s2.Extracted}");
+
+            // 落盘往返：从磁盘重新反序列化（等价新进程读取），与内存条目比对
+            int diskCount = 0;
+            try
+            {
+                var json = System.Text.Json.JsonSerializer.Deserialize<List<IndexEntry>>(File.ReadAllText(AppIndex.IndexPath));
+                diskCount = json?.Count ?? 0;
+            }
+            catch { diskCount = -1; }
+            Check("index.json 往返", diskCount == entries.Count, $"磁盘 {diskCount} / 内存 {entries.Count}");
+        }
+
+        // 6. 启动台纯逻辑（M6.3 首切片）：网格数学 / 搜索过滤 / key 判定
+        static void CheckLauncherModel()
+        {
+            Line("[6] 启动台纯逻辑");
+            Check("列数计算", LauncherModel.Columns(1200, 108, 12) == 10 && LauncherModel.Columns(100, 108, 12) == 1
+                && LauncherModel.Columns(0, 108, 12) == 1);
+            Check("搜索过滤", LauncherModel.Filter(MakeEntries("Notepad", "Notepad++", "记事本"), "note").Count == 2
+                && LauncherModel.Filter(MakeEntries("Notepad", "Notepad++"), "").Count == 2
+                && LauncherModel.Filter(MakeEntries("Notepad", "Notepad++", "记事本"), "  note  ").Count == 2);
+            Check("AUMID 判定", LauncherModel.IsUwpKey("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+                && !LauncherModel.IsUwpKey(@"C:\Program Files\App\app.exe"));
+        }
+
+        static List<IndexEntry> MakeEntries(params string[] names)
+        {
+            var list = new List<IndexEntry>();
+            int i = 0;
+            foreach (string n in names) list.Add(new IndexEntry { Name = n, Key = "k" + i++ });
+            return list;
         }
     }
 }
