@@ -86,6 +86,52 @@ namespace DeskHush
             finally { Marshal.FreeCoTaskMem(p); }
         }
 
+        // ---- .lnk 目标解析（M6.6「隐藏无快捷方式的应用」：UWP 快捷方式的目标是 AUMID）----
+
+        [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+        internal class ShellLinkRCW { }   // CLSID_ShellLink
+
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IShellLinkW
+        {
+            // vtable 前两方法按序声明（GetPath → GetIDList），只调 GetIDList
+            [PreserveSig] int GetPath(System.Text.StringBuilder pszFile, int cch, IntPtr pfd, uint fFlags);
+            [PreserveSig] int GetIDList(out IntPtr ppidl);
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern int SHCreateItemFromIDList(IntPtr pidl, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItem? ppv);
+
+        [DllImport("ole32.dll")]
+        static extern void CoTaskMemFree(IntPtr pv);
+
+        /// <summary>解析 .lnk 目标的解析名：UWP=AUMID，经典=完整路径；失败返回 ""。</summary>
+        public static string LinkTargetParsingName(string lnkPath)
+        {
+            try
+            {
+                object? obj = Activator.CreateInstance(typeof(ShellLinkRCW));
+                if (obj == null || !Marshal.IsComObject(obj)) return "";
+                try
+                {
+                    var persist = (System.Runtime.InteropServices.ComTypes.IPersistFile)obj;
+                    persist.Load(lnkPath, 0);   // STGM_READ
+                    var link = (IShellLinkW)obj;
+                    if (link.GetIDList(out IntPtr pidl) != 0 || pidl == IntPtr.Zero) return "";
+                    try
+                    {
+                        Guid iid = typeof(IShellItem).GUID;
+                        return SHCreateItemFromIDList(pidl, ref iid, out IShellItem? item) == 0 && item != null
+                            ? DisplayName(item, ShellGuids.SIGDN_DESKTOPABSOLUTEPARSING)
+                            : "";
+                    }
+                    finally { CoTaskMemFree(pidl); }
+                }
+                finally { Release(obj); }
+            }
+            catch { return ""; }
+        }
+
         // ---- UWP 启动（M6.3）：CLSID_ApplicationActivationManager / IID_IApplicationActivationManager ----
 
         public static readonly Guid CLSID_ApplicationActivationManager = new Guid("45BA127D-10A8-46EA-8AB7-56790876028E");

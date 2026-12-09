@@ -29,6 +29,9 @@ namespace DeskHush
 
         // 启动台 · 内容
         public string DisplayMode { get; set; } = "all";
+        public bool HideNoShortcutApps { get; set; } = false;   // 隐藏无 .lnk 快捷方式指向的应用条目
+        public bool ShowAppNames { get; set; } = true;          // 启动台图标下方显示应用名称
+        public int IndexSchema { get; set; } = 0;               // 索引 schema 版本（AppIndex.SchemaVersion；0=旧索引未标记）
 
         // 启动台 · 外观
         public string LayoutMode { get; set; } = "grid";          // Windows 首版只实现 grid（tech-design §10.3）
@@ -59,6 +62,14 @@ namespace DeskHush
             "heavy" => 24,
             _ => 16,
         };
+
+        /// <summary>图标档位 → DIP 尺寸（对齐 Mac IconSizeOption：小 96 / 中 112 / 大 128）。</summary>
+        public double LauncherIconSize => IconSize switch
+        {
+            "small" => 96,
+            "large" => 128,
+            _ => 112,
+        };
     }
 
     public static class Settings
@@ -69,6 +80,9 @@ namespace DeskHush
 
         static SettingsSchema? current;
         public static SettingsSchema Current => current ??= Load();
+
+        /// <summary>设置已保存（任何改动触发）。UI 层订阅做即时生效（M6.6：排列/内容/图标大小/底图）。</summary>
+        public static event Action? Changed;
 
         /// <summary>缺键回落默认值：反序列化到带默认值的新实例再逐属性拷贝（对齐 Mac decodeIfPresent）。</summary>
         public static SettingsSchema Load()
@@ -97,6 +111,9 @@ namespace DeskHush
                     DesktopShelfLabels = Bool("desktopShelfLabels", defaults.DesktopShelfLabels),
                     DesktopShelfShowAll = Bool("desktopShelfShowAll", defaults.DesktopShelfShowAll),
                     DisplayMode = Str("displayMode", defaults.DisplayMode),
+                    HideNoShortcutApps = Bool("hideNoShortcutApps", defaults.HideNoShortcutApps),
+                    ShowAppNames = Bool("showAppNames", defaults.ShowAppNames),
+                    IndexSchema = Int("indexSchema", defaults.IndexSchema),
                     LayoutMode = Str("layoutMode", defaults.LayoutMode),
                     TransitionEffect = Str("transitionEffect", defaults.TransitionEffect),
                     IconSize = Str("iconSize", defaults.IconSize),
@@ -129,6 +146,7 @@ namespace DeskHush
                 PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             };
             File.WriteAllText(Path_, JsonSerializer.Serialize(s, options));
+            Changed?.Invoke();
         }
 
         /// <summary>自检/测试：指向全新临时目录（不污染真实配置）并清空缓存实例。</summary>
