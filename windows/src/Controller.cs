@@ -114,5 +114,7 @@ namespace DeskHush
         public bool OverlayVisible => overlay.Visible;
         public bool OverlayAllToolWindows => overlay.AllToolWindows();
         public bool LauncherVisible => launcher != null;
+        /// <summary>设置窗 owner 用：启动台开着时打开设置，保证设置窗恒在其上。</summary>
+        public Window? LauncherWindow => launcher;
     }
 }

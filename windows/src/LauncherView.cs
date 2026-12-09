@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -11,32 +9,28 @@ using System.Windows.Media;
 namespace DeskHush
 {
     /// <summary>
-    /// 启动台网格窗（M6.3 首切片，tech-design §10.2）：
-    /// 主屏一扇无边框可激活窗，盖在收拢遮罩之上。模糊+压暗底图（启动台专属，收拢层为纯壁纸）
-    /// + 顶部搜索框（Dock 分层，不叠压网格）+ 自流式图标网格 + 键盘导航。
+    /// 启动台窗（M6.6 重构）：模糊+压暗底图 + 顶部搜索框 + 布局区。
+    /// 布局区按 Settings.LayoutMode 分派 ILauncherLayout（grid/蜂窝/圆环/搁架/星球，
+    /// 见 Layouts.cs）；内容按 DisplayMode 过滤（全部/仅应用/仅文件）。
     /// 单击/Enter 启动；Esc 退出。经典应用 Process.Start，UWP 走激活管理器（AUMID 即 key）。
-    /// 滚轮滚动翻页（滚动条隐藏）；显式分页/右键隐藏/常用度排序随 M6.3b。
     /// </summary>
     public sealed class LauncherView : Window
     {
-        const double TileW = 108;      // 单格宽（DIP）
-        const double TileH = 112;      // 单格高（图标 64 + 两行名，对齐 Mac 图标占比）
-        const double Gap = 12;
-
+        readonly int pxW, pxH;
         readonly TextBox search = new();
-        readonly ScrollViewer scroll = new();
-        readonly WrapPanel panel = new();
+        TextBlock searchPlaceholder = null!;   // 搜索占位符（文本为空时显示）
+        readonly ContentControl host = new();
+        ILauncherLayout? layout;
         readonly List<IndexEntry> shown = new();
-        readonly List<Border> cells = new();
-        int selected = -1;
-
-        static readonly Dictionary<string, ImageSource> iconCache = new();
+        Point? blankDown;   // 布局区空白处按下位置（null = 点在格子上，非空白点击）
 
         /// <summary>用户请求退出启动台（Esc）。Controller 负责整体撤场。</summary>
         public event Action? ExitRequested;
 
         public LauncherView(int pxW, int pxH, double dipX, double dipY, double dipW, double dipH)
         {
+            this.pxW = pxW;
+            this.pxH = pxH;
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
             ShowInTaskbar = false;
@@ -49,6 +43,105 @@ namespace DeskHush
             Height = dipH;
 
             // 模糊+压暗底图（启动台专属外观；底下收拢层是纯壁纸，两层语义分离）
+            ApplyBackground();
+
+            // 搜索栏：对齐 Mac（Panel.swift makeLauncherLayer）——240×28 圆角胶囊、字号 13、
+            // 文字居中、占位符「搜索」、无放大镜图标（Mac 用 NSTextField roundedBezel，非 NSSearchField）
+            // 模板重置：TextBox 默认模板自带内层边框，与外层胶囊描边叠成双框不协调——
+            // 只保留文字/光标（PART_ContentHost），视觉全部由外层胶囊负责
+            search.Template = new ControlTemplate(typeof(TextBox))
+            {
+                VisualTree = new FrameworkElementFactory(typeof(ScrollViewer), "PART_ContentHost"),
+            };
+            search.FocusVisualStyle = null;
+            search.Background = Brushes.Transparent;
+            search.BorderBrush = Brushes.Transparent;
+            search.Foreground = Brushes.White;
+            search.CaretBrush = Brushes.White;
+            search.FontSize = 13;
+            search.HorizontalAlignment = HorizontalAlignment.Stretch;
+            search.HorizontalContentAlignment = HorizontalAlignment.Center;
+            search.VerticalContentAlignment = VerticalAlignment.Center;
+            search.Margin = new Thickness(0);
+
+            searchPlaceholder = new TextBlock
+            {
+                Text = "搜索",
+                FontSize = 13,
+                Foreground = new SolidColorBrush(Color.FromArgb(140, 255, 255, 255)),
+                TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+            };
+            var searchPill = new Border
+            {
+                Width = 240,
+                Height = 28,
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(80, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 24, 0, 12),   // Mac topAnchor 24
+                Child = new Grid(),
+            };
+            ((Grid)searchPill.Child).Children.Add(search);
+            ((Grid)searchPill.Child).Children.Add(searchPlaceholder);
+
+            var root = new DockPanel { LastChildFill = true };
+            DockPanel.SetDock(searchPill, Dock.Top);
+            root.Children.Add(searchPill);
+            root.Children.Add(host);
+            Content = root;
+
+            search.TextChanged += (_, _) =>
+            {
+                searchPlaceholder.Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                Rebuild();
+            };
+            PreviewKeyDown += OnKey;
+
+            // 点布局区空白收起启动台（对齐 Mac 点外部撤销；撤场走 ExitRequested → 回收拢态）：
+            // 点在格子上不算空白（圆环选中/网格轻点语义不变）；位移大于阈值是拖拽不收起；
+            // 布局拖拽会捕获鼠标，host 收不到 Up，天然不会误触
+            host.MouseLeftButtonDown += (_, e) => blankDown = IsInsideCell(e.OriginalSource) ? null : e.GetPosition(host);
+            host.MouseLeftButtonUp += (_, e) =>
+            {
+                if (blankDown == null) return;
+                var p = e.GetPosition(host);
+                var d = blankDown.Value;
+                blankDown = null;
+                if (Math.Abs(p.X - d.X) < 8 && Math.Abs(p.Y - d.Y) < 8) ExitRequested?.Invoke();
+            };
+            // 失焦即收起（对齐 Mac：点其他应用时启动台自动撤场）；
+            // 但新前台是本进程（设置窗/托盘菜单/flyout）不退出——支持启动台开着时打开设置。
+            // ExitLauncher 幂等，与启动/Esc 路径叠加安全。
+            Deactivated += (_, _) => { if (!ForegroundIsOurs()) ExitRequested?.Invoke(); };
+
+            // 设置改动即时生效（排列/内容/图标大小/模糊/压暗）——对齐 Mac 即改即生效；
+            // 索引重建（后台重扫完成）也刷新网格
+            Settings.Changed += OnSettingsChanged;
+            AppIndex.Changed += OnIndexChanged;
+            Closed += (_, _) => { Settings.Changed -= OnSettingsChanged; AppIndex.Changed -= OnIndexChanged; };
+
+            Loaded += (_, _) =>
+            {
+                search.Focus();
+                EnsureIndex();
+            };
+        }
+
+        /// <summary>命中点是否在格子（LayoutCell）内部——向上走可视树判断。</summary>
+        static bool IsInsideCell(object source)
+        {
+            for (var d = source as DependencyObject; d != null; d = VisualTreeHelper.GetParent(d))
+                if (d is LayoutCell) return true;
+            return false;
+        }
+
+        void ApplyBackground()
+        {
             try
             {
                 var s = Settings.Current;
@@ -59,37 +152,21 @@ namespace DeskHush
                     Background = new SolidColorBrush(curtain.Fallback);
             }
             catch { Background = SystemColors.WindowBrush; }
+        }
 
-            // 搜索框 Dock 在顶部独立一行——网格从其下方开始，永不叠压
-            search.Width = 420;
-            search.Height = 34;
-            search.Margin = new Thickness(0, 28, 0, 12);
-            search.HorizontalAlignment = HorizontalAlignment.Center;
-            search.FontSize = 15;
+        void OnSettingsChanged()
+        {
+            // 触发源可能在后台线程（重扫完成回写 schema），切回 UI 线程
+            if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(new Action(OnSettingsChanged)); return; }
+            ApplyBackground();   // 压暗/模糊滑杆实时反馈
+            EnsureLayout();      // 排列模式变化重建布局实例
+            Rebuild();
+        }
 
-            panel.HorizontalAlignment = HorizontalAlignment.Center;
-            panel.VerticalAlignment = VerticalAlignment.Top;
-            panel.Margin = new Thickness(24, 4, 24, 24);
-
-            scroll.Content = panel;
-            scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;   // 无滚动条，滚轮/键盘仍可滚
-            scroll.Focusable = false;
-
-            var root = new DockPanel { LastChildFill = true };
-            DockPanel.SetDock(search, Dock.Top);
-            root.Children.Add(search);
-            root.Children.Add(scroll);
-            Content = root;
-
-            search.TextChanged += (_, _) => Rebuild();
-            PreviewKeyDown += OnKey;
-            MouseWheel += (_, e) => scroll.ScrollToVerticalOffset(scroll.VerticalOffset - e.Delta);
-
-            Loaded += (_, _) =>
-            {
-                search.Focus();
-                EnsureIndex();
-            };
+        void OnIndexChanged()
+        {
+            if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(new Action(OnIndexChanged)); return; }
+            Rebuild();
         }
 
         /// <summary>索引为空时后台重建（首启冷路径），完成前网格先空、搜索框占位提示。</summary>
@@ -97,68 +174,66 @@ namespace DeskHush
         {
             if (AppIndex.Entries.Count > 0) { Rebuild(); return; }
             search.Text = "";
-            ThreadPool.QueueUserWorkItem(_ =>
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
                 try { AppIndex.Rebuild(); } catch { }
-                Dispatcher.BeginInvoke(new Action(Rebuild));
+                // 完成后经 AppIndex.Changed 自动刷新（OnIndexChanged 已切 UI 线程）
             });
+        }
+
+        /// <summary>按当前设置构建布局（模式变化时切换实例）。</summary>
+        void EnsureLayout()
+        {
+            string mode = LauncherModel.NormalizeLayoutMode(Settings.Current.LayoutMode);
+            if (layout != null && layout.ModeName == mode) return;
+            if (layout != null)
+            {
+                layout.ActivateRequested -= OnActivate;
+                layout.Dispose();
+            }
+            layout = mode switch
+            {
+                "honeycomb" => new HoneycombLayout(),
+                "ring" => new RingLayout(),
+                "shelf" => new ShelfLayout(),
+                "sphere" => new SphereLayout(),
+                _ => (ILauncherLayout)new GridLayout(),
+            };
+            layout.ActivateRequested += OnActivate;
+            host.Content = layout.Root;
         }
 
         void Rebuild()
         {
-            var items = LauncherModel.Filter(AppIndex.Entries, search.Text);
+            var items = LauncherModel.FilterByDisplayMode(AppIndex.Entries, Settings.Current.DisplayMode);
+            if (Settings.Current.HideNoShortcutApps) items = LauncherModel.HideNoShortcut(items);
+            items = LauncherModel.Filter(items, search.Text);
             shown.Clear();
-            cells.Clear();
-            panel.Children.Clear();
-            selected = -1;
-
-            foreach (var e in items)
-            {
-                shown.Add(e);
-                panel.Children.Add(MakeCell(e));
-            }
-            if (shown.Count > 0) Select(0, quiet: true);
+            shown.AddRange(items);
+            EnsureLayout();
+            if (layout == null) return;
+            layout.Update(shown);
+            layout.FocusEntry(0);   // 星球：搜索命中转正面；其余 no-op
         }
 
-        Border MakeCell(IndexEntry e)
+        void OnActivate(IndexEntry e) => Launch(e);
+
+        /// <summary>前台窗口是否属于本进程（设置窗/托盘菜单/flyout）——是则失焦不退出启动台。</summary>
+        static bool ForegroundIsOurs()
         {
-            var img = new Image { Width = 64, Height = 64, Margin = new Thickness(0, 6, 0, 2) };
-            var src = LoadIcon(e.IconPath);
-            if (src != null) img.Source = src;
-
-            var text = new TextBlock
+            try
             {
-                Text = e.Name,
-                FontSize = 12,
-                Foreground = Brushes.White,
-                TextAlignment = TextAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                TextWrapping = TextWrapping.Wrap,
-                MaxHeight = 28,
-            };
-
-            var stack = new StackPanel();
-            stack.Children.Add(img);
-            stack.Children.Add(text);
-
-            int index = shown.IndexOf(e);
-            var border = new Border
-            {
-                Width = TileW,
-                Height = TileH,
-                Margin = new Thickness(Gap / 2, Gap / 2, Gap / 2, Gap / 2),
-                Background = Brushes.Transparent,
-                CornerRadius = new CornerRadius(8),
-                Child = stack,
-                Cursor = Cursors.Hand,
-            };
-            border.MouseLeftButtonDown += (_, _) => { Select(index); Launch(shown[index]); };
-            border.MouseEnter += (_, _) => { if (selected != index) Select(index, quiet: true); };
-            cells.Add(border);
-            return border;
+                IntPtr fg = Native.GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+                Native.GetWindowThreadProcessId(fg, out uint pid);
+                return pid == (uint)Environment.ProcessId;
+            }
+            catch { return false; }
         }
 
-        static ImageSource? LoadIcon(string path)
+        static readonly Dictionary<string, ImageSource> iconCache = new();
+
+        internal static ImageSource? LoadIcon(string path, int decodePx = 128)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
             if (iconCache.TryGetValue(path, out var cached)) return cached;
@@ -168,7 +243,7 @@ namespace DeskHush
                 bmp.BeginInit();
                 bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
                 bmp.UriSource = new Uri(path);
-                bmp.DecodePixelWidth = 64;
+                bmp.DecodePixelWidth = decodePx;
                 bmp.EndInit();
                 bmp.Freeze();
                 iconCache[path] = bmp;
@@ -177,21 +252,8 @@ namespace DeskHush
             catch { return null; }
         }
 
-        void Select(int index, bool quiet = false)
-        {
-            if (shown.Count == 0) { selected = -1; return; }
-            index = Math.Clamp(index, 0, shown.Count - 1);
-            if (selected >= 0 && selected < cells.Count)
-                cells[selected].Background = Brushes.Transparent;
-            selected = index;
-            if (!quiet)
-                cells[selected].BringIntoView();
-            cells[selected].Background = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255));
-        }
-
         void OnKey(object sender, KeyEventArgs e)
         {
-            int cols = LauncherModel.Columns(ActualWidth - 48 - 24, TileW, Gap);
             switch (e.Key)
             {
                 case Key.Escape:
@@ -200,14 +262,14 @@ namespace DeskHush
                     break;
                 case Key.Enter:
                     e.Handled = true;
-                    if (selected >= 0 && selected < shown.Count) Launch(shown[selected]);
+                    layout?.ActivateSelected();
                     break;
-                case Key.Left: e.Handled = true; Select(selected - 1); break;
-                case Key.Right: e.Handled = true; Select(selected + 1); break;
-                case Key.Up: e.Handled = true; Select(selected - cols); break;
-                case Key.Down: e.Handled = true; Select(selected + cols); break;
-                case Key.PageUp: e.Handled = true; scroll.PageUp(); break;
-                case Key.PageDown: e.Handled = true; scroll.PageDown(); break;
+                case Key.Left: e.Handled = true; layout?.MoveSelection(-1, 0); break;
+                case Key.Right: e.Handled = true; layout?.MoveSelection(1, 0); break;
+                case Key.Up: e.Handled = true; layout?.MoveSelection(0, -1); break;
+                case Key.Down: e.Handled = true; layout?.MoveSelection(0, 1); break;
+                case Key.PageUp: e.Handled = true; (layout as GridLayout)?.FlipPageKey(-1); break;
+                case Key.PageDown: e.Handled = true; (layout as GridLayout)?.FlipPageKey(1); break;
             }
         }
 
