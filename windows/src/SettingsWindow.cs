@@ -153,6 +153,37 @@ namespace DeskHush
             };
             root.Children.Add(Field("索引", rescan));
 
+            // ---- 桌面（钉选层，对齐 Mac desktopShelf* 四项） ----
+            root.Children.Add(Section("桌面"));
+            var shelfEnabled = new CheckBox { Content = "收拢时显示钉选条目", IsChecked = s.DesktopShelfEnabled, Margin = RowMargin };
+            shelfEnabled.Checked += (_, _) => Save(x => x.DesktopShelfEnabled = true);
+            shelfEnabled.Unchecked += (_, _) => Save(x => x.DesktopShelfEnabled = false);
+            root.Children.Add(shelfEnabled);
+
+            var shelfLayout = new ComboBox { MinWidth = 120 };
+            foreach (var (label, val) in new[]
+            {
+                ("跟随启动台", "follow"), ("网格", "grid"), ("蜂窝", "honeycomb"), ("圆环", "ring"), ("搁架", "shelf"), ("星球", "sphere"),
+            })
+                shelfLayout.Items.Add(new ComboBoxItem { Content = label, Tag = val });
+            shelfLayout.SelectedIndex = s.DesktopShelfLayout switch
+            {
+                "grid" => 1, "honeycomb" => 2, "ring" => 3, "shelf" => 4, "sphere" => 5, _ => 0,
+            };
+            shelfLayout.SelectionChanged += (_, _) =>
+                Save(x => x.DesktopShelfLayout = (string)((ComboBoxItem)shelfLayout.SelectedItem).Tag!);
+            root.Children.Add(Field("桌面排列", shelfLayout));
+
+            var shelfLabels = new CheckBox { Content = "显示名称标签", IsChecked = s.DesktopShelfLabels, Margin = RowMargin };
+            shelfLabels.Checked += (_, _) => Save(x => x.DesktopShelfLabels = true);
+            shelfLabels.Unchecked += (_, _) => Save(x => x.DesktopShelfLabels = false);
+            root.Children.Add(shelfLabels);
+
+            var shelfShowAll = new CheckBox { Content = "显示全部应用与文件（免逐个钉选）", IsChecked = s.DesktopShelfShowAll, Margin = RowMargin };
+            shelfShowAll.Checked += (_, _) => Save(x => x.DesktopShelfShowAll = true);
+            shelfShowAll.Unchecked += (_, _) => Save(x => x.DesktopShelfShowAll = false);
+            root.Children.Add(shelfShowAll);
+
             // ---- 快捷键 ----            root.Children.Add(Section("快捷键"));
             launcherKeyBox = new HotkeyBox(s.LauncherKeyCode, s.LauncherModifiers);
             launcherKeyBox.Committed += () => Save(x =>

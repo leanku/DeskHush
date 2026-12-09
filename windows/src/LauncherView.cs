@@ -195,17 +195,20 @@ namespace DeskHush
                 layout.ActivateRequested -= OnActivate;
                 layout.Dispose();
             }
-            layout = mode switch
-            {
-                "honeycomb" => new HoneycombLayout(),
-                "ring" => new RingLayout(),
-                "shelf" => new ShelfLayout(),
-                "sphere" => new SphereLayout(),
-                _ => (ILauncherLayout)new GridLayout(),
-            };
+            layout = MakeLayout(mode);
             layout.ActivateRequested += OnActivate;
             host.Content = layout.Root;
         }
+
+        /// <summary>布局工厂（启动台/桌面钉选层共用，对齐 Mac Panel/Tidy 同款工厂）。</summary>
+        internal static ILauncherLayout MakeLayout(string mode) => mode switch
+        {
+            "honeycomb" => new HoneycombLayout(),
+            "ring" => new RingLayout(),
+            "shelf" => new ShelfLayout(),
+            "sphere" => new SphereLayout(),
+            _ => new GridLayout(),
+        };
 
         bool closeStarted;
 

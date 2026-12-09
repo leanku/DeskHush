@@ -318,6 +318,35 @@ namespace DeskHush
             probe = Settings.Current; probe.IconSize = "medium"; Settings.Save(probe); Settings.ClearCacheForTest();
             Check("图标档位·中", Settings.Current.LauncherIconSize == 112);
 
+            // 桌面钉选层存储：JSON 往返 / cleanup 剔除失效 / Applied 排序（独立临时目录，不碰真实文件）
+            try
+            {
+                DesktopStore.TestDir = Path.Combine(Path.GetTempPath(), "deskhush-selftest-deskstore-" + Guid.NewGuid().ToString("N")[..8]);
+                DesktopStore.ResetForTest();
+                DesktopStore.AddVisible("k1");
+                DesktopStore.AddVisible("k2");
+                DesktopStore.AddVisible("k1");   // 重复添加幂等
+                Check("钉选清单·往返", DesktopStore.VisibleKeys.Count == 2
+                    && DesktopStore.ContainsVisible("k2"));
+                DesktopStore.Cleanup(new[] { "k2", "k3" });
+                Check("钉选清单·cleanup", DesktopStore.VisibleKeys.Count == 1
+                    && DesktopStore.ContainsVisible("k2"));
+                var applied = DesktopStore.Applied(new List<string> { "k3", "k2", "k9" });
+                Check("桌面层排序·Applied", applied.Count == 2 && applied[0] == "k2" && applied[1] == "k3");
+            }
+            catch (Exception ex)
+            {
+                Check("桌面钉选层存储", false, ex.GetType().Name);
+            }
+            finally { DesktopStore.TestDir = null; }
+
+            // 桌面钉选层设置键解析（M6.4 已入 schema，此处验证默认与改写落盘）
+            Settings.ResetForTest();
+            Check("钉选层设置·默认", Settings.Current.DesktopShelfEnabled
+                && Settings.Current.DesktopShelfLayout == "follow"
+                && Settings.Current.DesktopShelfLabels
+                && !Settings.Current.DesktopShelfShowAll);
+
             // 桌面文件枚举：不抛 + 无隐藏/系统文件（EnumerateFiles 默认跳过）+ desktop.ini 排除
             try
             {

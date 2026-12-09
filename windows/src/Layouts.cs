@@ -27,6 +27,10 @@ namespace DeskHush
         void FocusEntry(int index);
         /// <summary>当前可见格子（过渡效果的作用对象；网格 = 当前页）。</summary>
         IReadOnlyList<FrameworkElement> VisibleCells { get; }
+        /// <summary>桌面钉选语境：单击只选中、双击才激活（对齐 Mac cellContext desktop）。</summary>
+        bool DesktopContext { get; set; }
+        /// <summary>桌面层名称标签开关（desktopShelfLabels，独立于启动台 ShowAppNames）。</summary>
+        bool DesktopShowLabels { get; set; }
         event Action<IndexEntry>? ActivateRequested;
     }
 
@@ -91,6 +95,7 @@ namespace DeskHush
             {
                 pressed = true;
                 downAt = e.GetPosition(this);
+                if (e.ClickCount >= 2) DoubleClicked?.Invoke(this);   // 桌面语境双击打开
                 if (!ClickOnUp) clicked(this);
             };
             MouseLeftButtonUp += (_, e) =>
@@ -107,6 +112,12 @@ namespace DeskHush
 
         /// <summary>true = 松手且位移小于拖拽阈值才触发点击（网格拖拽翻页用）；false = 按下即触发（默认）。</summary>
         public bool ClickOnUp { get; set; }
+        /// <summary>桌面语境：双击事件（DesktopShelf 接线为激活；启动台不订阅）。</summary>
+        public event Action<LayoutCell>? DoubleClicked;
+        /// <summary>桌面钉选语境标记（由所属布局的 DesktopContext 传播，控制标签来源与点击语义）。</summary>
+        public bool DesktopMode { get; set; }
+        /// <summary>桌面层名称标签开关（DesktopMode=true 时生效）。</summary>
+        public bool DesktopShowLabels { get; set; } = true;
         Point downAt;
         bool pressed;
 
@@ -135,8 +146,9 @@ namespace DeskHush
             layoutScale.ScaleY = scale;
             lastOpacity = opacity;
             UpdateOpacity();
-            // 名称显示 = 布局语义 + 全局开关（showAppNames，设置即时生效）
-            Label.Visibility = showLabel && Settings.Current.ShowAppNames ? Visibility.Visible : Visibility.Collapsed;
+            // 名称显示 = 布局语义 + 名称开关（桌面语境读 desktopShelfLabels，启动台读 showAppNames）
+            bool namesOn = DesktopMode ? DesktopShowLabels : Settings.Current.ShowAppNames;
+            Label.Visibility = showLabel && namesOn ? Visibility.Visible : Visibility.Collapsed;
             Background = selected ? SelectedBg : Brushes.Transparent;
             BorderBrush = selected ? SelectedBorder : null;
             BorderThickness = selected ? new Thickness(1) : new Thickness(0);
@@ -157,6 +169,8 @@ namespace DeskHush
         public abstract string ModeName { get; }
         public FrameworkElement Root => this;
         public IReadOnlyList<FrameworkElement> VisibleCells => Cells;
+        public bool DesktopContext { get; set; }
+        public bool DesktopShowLabels { get; set; } = true;
         public event Action<IndexEntry>? ActivateRequested;
 
         protected AnimLayout()
@@ -217,6 +231,9 @@ namespace DeskHush
             foreach (var e in Entries)
             {
                 var c = new LayoutCell(e, OnCellClick);
+                c.DesktopMode = DesktopContext;
+                c.DesktopShowLabels = DesktopShowLabels;
+                c.DoubleClicked += cc => { if (DesktopContext) FireActivate(cc.Entry); };   // 桌面语境双击打开
                 Cells.Add(c);
                 Children.Add(c);
             }
@@ -236,6 +253,9 @@ namespace DeskHush
 
     public sealed class GridLayout : Grid, ILauncherLayout
     {
+        public bool DesktopContext { get; set; }
+        public bool DesktopShowLabels { get; set; } = true;
+
         // Mac GridView.Const：每页固定 5 行 × 7 列（对齐原生启动台密度）
         const int MaxCols = 7, MaxRows = 5;
         const double Pad = 30, MinGapX = 20, MinGapY = 16, MaxGapX = 66, MaxGapY = 44;
@@ -412,7 +432,14 @@ namespace DeskHush
                 var canvas = (Canvas)pagesHost.Children[i / capacity];
                 int idx = i % capacity;
                 int col = idx % g.cols, row = idx / g.cols;
-                var c = new LayoutCell(shown[i], _ => { Select(i); ActivateRequested?.Invoke(shown[i]); });
+                var c = new LayoutCell(shown[i], _ =>
+                {
+                    Select(i);
+                    if (!DesktopContext) ActivateRequested?.Invoke(shown[i]);   // 桌面语境：单击只选中，双击打开
+                });
+                c.DesktopMode = DesktopContext;
+                c.DesktopShowLabels = DesktopShowLabels;
+                c.DoubleClicked += _ => { if (DesktopContext) ActivateRequested?.Invoke(shown[i]); };
                 c.ClickOnUp = true;   // 配合拖拽翻页：按下即启动会误触发，松手且位移小才算点击
                 c.MouseEnter += (_, _) => Select(i, quiet: true);
                 Canvas.SetLeft(c, g.startX + col * (LayoutCell.CellWidth + g.gapX));
@@ -520,6 +547,8 @@ namespace DeskHush
         protected override void OnCellClick(LayoutCell c)
         {
             // 不立即启动：按下可能是一次拖拽的开始。松手时位移小于阈值才算点击（tap）。
+            // 桌面语境：单击无动作（双击打开走 LayoutCell.DoubleClicked）。
+            if (DesktopContext) return;
             pendingTap = c;
         }
 
@@ -665,6 +694,7 @@ namespace DeskHush
         {
             int idx = Cells.IndexOf(c);
             if (idx < 0) return;
+            if (DesktopContext) { focus = idx; Align(); return; }   // 桌面语境：单击只对焦，双击打开
             if (idx == focus && lift.Length > idx && lift[idx] > 0.8) FireActivate(c.Entry);   // 圆心项再点 = 启动
             else { focus = idx; Align(); }
         }
@@ -761,6 +791,7 @@ namespace DeskHush
         {
             int idx = Cells.IndexOf(c);
             if (idx < 0) return;
+            if (DesktopContext) { focus = idx; return; }   // 桌面语境：单击只对焦，双击打开
             if (idx == focus) FireActivate(c.Entry);
             else focus = idx;
         }
@@ -864,6 +895,7 @@ namespace DeskHush
         {
             int idx = Cells.IndexOf(c);
             if (idx < 0 || !c.IsVisible) return;
+            if (DesktopContext) { FocusEntry(idx); return; }   // 桌面语境：单击只对焦，双击打开
             if (idx == selected) FireActivate(c.Entry);
             else FocusEntry(idx);
         }

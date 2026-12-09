@@ -42,18 +42,28 @@ namespace DeskHush
                     Width = sc.dipW,
                     Height = sc.dipH,
                 };
-                // 底图：有快照贴图，没有就纯色
+                // 底图：有快照贴图，没有就纯色；之上叠桌面钉选层（收拢时显示钉选条目）
+                var shelf = new DesktopShelfHost();
+                win.Shelf = shelf;
                 if (snap.Bitmap != null)
                 {
-                    win.Content = new System.Windows.Controls.Image
+                    win.Content = new System.Windows.Controls.Grid
                     {
-                        Source = snap.Bitmap,
-                        Stretch = System.Windows.Media.Stretch.Fill,
+                        Children =
+                        {
+                            new System.Windows.Controls.Image
+                            {
+                                Source = snap.Bitmap,
+                                Stretch = System.Windows.Media.Stretch.Fill,
+                            },
+                            shelf,
+                        },
                     };
                 }
                 else
                 {
                     win.Background = new System.Windows.Media.SolidColorBrush(snap.Fallback);
+                    win.Content = shelf;
                 }
 
                 // Esc 兜底（窗偶获焦点时）；正常退出走收拢热键 / 托盘 toggle（M6.5 对齐 Mac 点击无动作）
@@ -181,6 +191,9 @@ namespace DeskHush
         IntPtr hwnd;
         bool pinnedAboveDesktop;
 
+        /// <summary>桌面钉选层（收拢时壁纸之上显示钉选条目；总开关关 = Clear 不装载）。</summary>
+        public DesktopShelfHost? Shelf { get; set; }
+
         /// <summary>创建窗口句柄 → 扩展样式 → 事件钩子 → 压底 → 自检层级。</summary>
         public void Open()
         {
@@ -195,6 +208,23 @@ namespace DeskHush
             Show();
             ToBottom();
             CheckLayer();
+            // 钉选层：首次装载 + 索引/设置/钉选清单变更即时刷新（后台线程事件切 UI 线程）
+            OnShelfRefresh();
+            AppIndex.Changed += OnShelfRefresh;
+            Settings.Changed += OnShelfRefresh;
+            DesktopStore.Changed += OnShelfRefresh;
+            Closed += (_, _) =>
+            {
+                AppIndex.Changed -= OnShelfRefresh;
+                Settings.Changed -= OnShelfRefresh;
+                DesktopStore.Changed -= OnShelfRefresh;
+            };
+        }
+
+        void OnShelfRefresh()
+        {
+            if (Dispatcher.CheckAccess()) Shelf?.Refresh();
+            else Dispatcher.BeginInvoke(new Action(() => Shelf?.Refresh()));
         }
 
         /// <summary>定位桌面图标列表（Progman/WorkerW → SHELLDLL_DefView → SysListView32）。</summary>
