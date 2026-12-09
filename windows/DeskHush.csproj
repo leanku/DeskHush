@@ -21,6 +21,13 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- 应用图标（exe 资源管理器/任务栏图标） -->
+    <ApplicationIcon>assets\logo.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 托盘图标内嵌资源（单文件发布可读，不落盘） -->
+    <EmbeddedResource Include="assets\logo.ico" />
+  </ItemGroup>
 
 </Project>

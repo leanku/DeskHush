@@ -24,10 +24,14 @@ namespace DeskHush
         {
             Title = "DeskHush 设置";
             Width = 500;
-            Height = 480;
+            // 高度自适应内容（M6.6 加了内容/排列/图标大小/索引/名称开关 5 行后 480 已装不下，
+            // 滑杆行会被滚动视口底边截断成"半截滑块"）；固定 Width + SizeToContent=Height 安全组合
+            SizeToContent = SizeToContent.Height;
+            MinHeight = 420;
             ResizeMode = ResizeMode.CanMinimize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ShowInTaskbar = false;
+            Topmost = true;   // 收拢/启动台态从托盘打开时压在遮罩之上（对齐 Mac：设置窗 level 高于壁纸层）
 
             var s = Settings.Current;
 
@@ -47,6 +51,46 @@ namespace DeskHush
             // ---- 启动台 ----
             root.Children.Add(Section("启动台"));
 
+            var displayMode = new ComboBox { MinWidth = 120 };
+            foreach (var (label, val) in new[] { ("全部", "all"), ("仅应用", "appsOnly"), ("仅文件", "filesOnly") })
+                displayMode.Items.Add(new ComboBoxItem { Content = label, Tag = val });
+            displayMode.SelectedIndex = s.DisplayMode switch { "appsOnly" => 1, "filesOnly" => 2, _ => 0 };
+            displayMode.SelectionChanged += (_, _) =>
+                Save(x => x.DisplayMode = (string)((ComboBoxItem)displayMode.SelectedItem).Tag!);
+            root.Children.Add(Field("内容", displayMode));
+
+            var hideNoLnk = new CheckBox { Content = "隐藏无快捷方式的应用", IsChecked = s.HideNoShortcutApps, Margin = RowMargin };
+            hideNoLnk.Checked += (_, _) => { Save(x => x.HideNoShortcutApps = true); ReindexIfLegacy(); };
+            hideNoLnk.Unchecked += (_, _) => Save(x => x.HideNoShortcutApps = false);
+            root.Children.Add(hideNoLnk);
+
+            var showNames = new CheckBox { Content = "显示应用名称", IsChecked = s.ShowAppNames, Margin = RowMargin };
+            showNames.Checked += (_, _) => Save(x => x.ShowAppNames = true);
+            showNames.Unchecked += (_, _) => Save(x => x.ShowAppNames = false);
+            root.Children.Add(showNames);
+
+            var layoutMode = new ComboBox { MinWidth = 120 };
+            foreach (var (label, val) in new[]
+            {
+                ("网格", "grid"), ("蜂窝", "honeycomb"), ("圆环", "ring"), ("搁架", "shelf"), ("星球", "sphere"),
+            })
+                layoutMode.Items.Add(new ComboBoxItem { Content = label, Tag = val });
+            layoutMode.SelectedIndex = LauncherModel.NormalizeLayoutMode(s.LayoutMode) switch
+            {
+                "honeycomb" => 1, "ring" => 2, "shelf" => 3, "sphere" => 4, _ => 0,
+            };
+            layoutMode.SelectionChanged += (_, _) =>
+                Save(x => x.LayoutMode = (string)((ComboBoxItem)layoutMode.SelectedItem).Tag!);
+            root.Children.Add(Field("排列", layoutMode));
+
+            var iconSize = new ComboBox { MinWidth = 120 };
+            foreach (var (label, val) in new[] { ("小", "small"), ("中", "medium"), ("大", "large") })
+                iconSize.Items.Add(new ComboBoxItem { Content = label, Tag = val });
+            iconSize.SelectedIndex = s.IconSize switch { "small" => 0, "large" => 2, _ => 1 };
+            iconSize.SelectionChanged += (_, _) =>
+                Save(x => x.IconSize = (string)((ComboBoxItem)iconSize.SelectedItem).Tag!);
+            root.Children.Add(Field("图标大小", iconSize));
+
             var dimRow = new Grid { Margin = RowMargin };
             dimRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             dimRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -57,6 +101,8 @@ namespace DeskHush
                 Value = s.BackgroundDim,
                 TickFrequency = 0.05,
                 IsSnapToTickEnabled = true,
+                IsMoveToPointEnabled = true,   // 点轨道直接跳到该位置（默认只能拖滑块）
+                MinWidth = 160,
                 VerticalAlignment = VerticalAlignment.Center,
             };
             var dimLabel = new TextBlock { Text = Math.Round(s.BackgroundDim * 100) + "%", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0), MinWidth = 38 };
@@ -96,8 +142,7 @@ namespace DeskHush
             };
             root.Children.Add(Field("索引", rescan));
 
-            // ---- 快捷键 ----
-            root.Children.Add(Section("快捷键"));
+            // ---- 快捷键 ----            root.Children.Add(Section("快捷键"));
             launcherKeyBox = new HotkeyBox(s.LauncherKeyCode, s.LauncherModifiers);
             launcherKeyBox.Committed += () => Save(x =>
             {
@@ -133,8 +178,15 @@ namespace DeskHush
 
         /// <summary>防抖保存（滑杆拖动高频触发）：先改内存，落盘可延迟合并。</summary>
         DispatcherTimer? debounce;
-        void Save(Action<SettingsSchema> mutate, bool debounceSave = false)
+        /// <summary>勾选「隐藏无快捷方式」时：旧 schema 索引无统一标记，后台强制重扫
+        /// （完成后 AppIndex.Changed → 启动台自动刷新；重扫内部会把索引 schema 升到当前版本）。</summary>
+        void ReindexIfLegacy()
         {
+            if (Settings.Current.IndexSchema == AppIndex.SchemaVersion) return;
+            new System.Threading.Thread(() => { try { AppIndex.Rebuild(); } catch { } }) { IsBackground = true }.Start();
+        }
+
+        void Save(Action<SettingsSchema> mutate, bool debounceSave = false)        {
             mutate(Settings.Current);
             if (!debounceSave) { Settings.Save(Settings.Current); return; }
             if (debounce == null)
