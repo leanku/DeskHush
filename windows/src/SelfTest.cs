@@ -34,6 +34,7 @@ namespace DeskHush
                     CheckAppIndex();
                     CheckLauncherModel();
                     CheckM64Logic();
+                    CheckM66Logic();
                 }
                 catch (Exception ex) { failure = ex; }
             });
@@ -182,7 +183,7 @@ namespace DeskHush
             _ = diag;
 
             Check("枚举数 > 0", entries.Count > 0, $"{entries.Count} 条");
-            Check("全条目通过清洗", entries.All(e => AppIndex.GoodName(e.Name)));
+            Check("应用条目过清洗", entries.All(e => e.IsDesktopFile || AppIndex.GoodName(e.Name)));
 
             var (cached, extracted, failed) = AppIndex.LastIconStats;
             Check("图标缓存落盘", extracted + cached > 0 && File.Exists(entries.FirstOrDefault(e => e.IconPath.Length > 0)?.IconPath ?? ""),
@@ -247,6 +248,82 @@ namespace DeskHush
             int i = 0;
             foreach (string n in names) list.Add(new IndexEntry { Name = n, Key = "k" + i++ });
             return list;
+        }
+
+        /// <summary>M6.6 第一片纯逻辑：内容过滤 / 布局模式解析 / 桌面文件枚举规则。</summary>
+        static void CheckM66Logic()
+        {
+            Line("[8] M6.6 内容过滤与布局模式");
+            var apps = MakeEntries("记事本", "计算器");
+            var files = new List<IndexEntry>
+            {
+                new() { Name = "报告.docx", Key = @"C:\Users\a\Desktop\报告.docx", Kind = "desktopFile" },
+                new() { Name = "工具.lnk", Key = @"C:\Users\a\Desktop\工具.lnk", Kind = "desktopFile" },
+            };
+            var all = new List<IndexEntry>();
+            all.AddRange(apps);
+            all.AddRange(files);
+
+            var filteredAll = LauncherModel.FilterByDisplayMode(all, "all");
+            var filteredApps = LauncherModel.FilterByDisplayMode(all, "appsOnly");
+            var filteredFiles = LauncherModel.FilterByDisplayMode(all, "filesOnly");
+            var filteredUnknown = LauncherModel.FilterByDisplayMode(all, "whatever");
+            Check("内容过滤·全部", filteredAll.Count == 4 && filteredUnknown.Count == 4);
+            Check("内容过滤·仅应用", filteredApps.Count == 2 && filteredApps.All(e => !e.IsDesktopFile));
+            Check("内容过滤·仅文件", filteredFiles.Count == 2 && filteredFiles.All(e => e.IsDesktopFile));
+
+            Check("隐藏无快捷方式过滤", LauncherModel.HideNoShortcut(new[]
+            {
+                new IndexEntry { Name = "经典", Key = @"C:\a.lnk", IsUwp = false },
+                new IndexEntry { Name = "有快捷", Key = "p1!App", IsUwp = true, HasShortcut = true },
+                new IndexEntry { Name = "无快捷", Key = "p2!App", IsUwp = true, HasShortcut = false },
+                new IndexEntry { Name = "虚拟项", Key = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", IsUwp = false, HasShortcut = false },
+                new IndexEntry { Name = "旧索引", Key = "p3!App", IsUwp = true },   // 缺键默认 true 不过滤
+                new IndexEntry { Name = "桌面文件", Key = @"C:\a.txt", IsUwp = false, Kind = "desktopFile" },
+            }).Count == 4   // 经典/有快捷/旧索引/桌面文件保留；无快捷与虚拟项被隐藏
+                && LauncherModel.HideNoShortcut(new[]
+                {
+                    new IndexEntry { Name = "无快捷", Key = "p2!App", IsUwp = true, HasShortcut = false },
+                    new IndexEntry { Name = "保留", Key = "p1!App", IsUwp = true, HasShortcut = true },
+                })[^1].Name == "保留"
+                && AppIndex.GoodName("@{Microsoft.VCLibs.140.00_x64?ms-resource://x}") == false
+                && AppIndex.GoodName("计算器") == true
+                && AppIndex.GoodName("许可信息.txt") == false
+                && AppIndex.GoodName("产品手册") == false
+                && AppIndex.GoodName("官方网站") == false
+                && AppIndex.GoodName(new string('长', 61)) == false
+                && AppIndex.GoodName(new string('长', 60)) == true);
+
+            Check("布局模式解析", LauncherModel.NormalizeLayoutMode("honeycomb") == "honeycomb"
+                && LauncherModel.NormalizeLayoutMode("ring") == "ring"
+                && LauncherModel.NormalizeLayoutMode("shelf") == "shelf"
+                && LauncherModel.NormalizeLayoutMode("grid") == "grid"
+                && LauncherModel.NormalizeLayoutMode(null) == "grid"
+                && LauncherModel.NormalizeLayoutMode("bogus") == "grid");
+
+            Settings.ResetForTest();
+            var probe = Settings.Current;
+            Check("图标档位·默认中", probe.LauncherIconSize == 112);
+            probe.IconSize = "small"; Settings.Save(probe); Settings.ClearCacheForTest();
+            Check("图标档位·小", Settings.Current.LauncherIconSize == 96);
+            probe = Settings.Current; probe.IconSize = "large"; Settings.Save(probe); Settings.ClearCacheForTest();
+            Check("图标档位·大", Settings.Current.LauncherIconSize == 128);
+            probe = Settings.Current; probe.IconSize = "medium"; Settings.Save(probe); Settings.ClearCacheForTest();
+            Check("图标档位·中", Settings.Current.LauncherIconSize == 112);
+
+            // 桌面文件枚举：不抛 + 无隐藏/系统文件（EnumerateFiles 默认跳过）+ desktop.ini 排除
+            try
+            {
+                var desk = AppIndex.EnumerateDesktopFiles();
+                Check("桌面枚举安全", true, $"{desk.Count} 个文件");
+                Check("desktop.ini 排除", desk.TrueForAll(f =>
+                    !Path.GetFileName(f).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)));
+                Check("全为存在文件", desk.TrueForAll(File.Exists));
+            }
+            catch (Exception ex)
+            {
+                Check("桌面枚举安全", false, "异常 " + ex.GetType().Name);
+            }
         }
     }
 }
