@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <!-- 托盘图标用 WinForms 的 NotifyIcon，与 WPF 混用 -->
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <LangVersion>12</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>DeskHush</AssemblyName>
+    <RootNamespace>DeskHush</RootNamespace>
+    <Version>0.6.1</Version>
+    <Product>DeskHush</Product>
+    <AssemblyTitle>DeskHush</AssemblyTitle>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- 让非 Windows 的机器（Mac CI/编译检查）也能编译；真正的 exe 在 Windows 上生成 -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- 按显示器真实像素工作（WinForms/WPF 混用统一走此属性，tech-design §10.1） -->
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+</Project>
