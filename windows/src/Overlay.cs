@@ -57,12 +57,12 @@ namespace DeskHush
                 }
 
                 win.SourceInitialized += (_, _) => ApplyToolWindowStyles(win);
-                // Esc 收起（失焦收起由 Controller 统一监视，M6.1 先做 Esc + 点击遮罩）
+                // M6.5 对齐 Mac：收拢遮罩不吃点击（Mac 壁纸窗 nonactivating，点击不发生任何事），
+                // 退出途径只有收拢热键 / 托盘 toggle；Esc 仅在窗偶获焦点时兜底
                 win.PreviewKeyDown += (_, e) =>
                 {
                     if (e.Key == Key.Escape) { e.Handled = true; TidyExitRequested?.Invoke(); }
                 };
-                win.MouseDown += (_, _) => TidyExitRequested?.Invoke();
 
                 win.Show();
                 windows.Add(win);

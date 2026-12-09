@@ -21,6 +21,10 @@ namespace DeskHush
             if (args.Length >= 1 && args[0] == "--selftest")
                 return SelfTest.Run(args.Length >= 2 ? args[1] : "selftest-out");
 
+            // 活体测试：DeskHush.exe --livetest [输出目录]（真机脚本化收拢/呼出验证）
+            if (args.Length >= 1 && args[0] == "--livetest")
+                return LiveTest.Run(args.Length >= 2 ? args[1] : "livetest-out");
+
             // 单实例：第二个实例直接退出
             using var mutex = new Mutex(true, MutexName, out bool first);
             if (!first)
@@ -30,9 +34,11 @@ namespace DeskHush
             }
 
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            CrashLog.Attach(app);   // 任何 UI 线程异常：记录 + 提示，不再无声闪退
             var controller = new Controller(Dispatcher.CurrentDispatcher);
             var hotkeys = new HotKeys();
             System.Windows.Forms.NotifyIcon? tray = null;
+            SettingsWindow? settingsWindow = null;
 
             bool ExitTidyAndCleanup()
             {
@@ -49,9 +55,25 @@ namespace DeskHush
                     Visible = true,
                 };
                 var menu = new System.Windows.Forms.ContextMenuStrip();
-                menu.Items.Add("收拢桌面", null, (_, _) => controller.Dispatcher.BeginInvoke(new Action(() => controller.EnterTidy())));
+                // 收拢键语义与热键一致（toggle：Normal→收拢，覆盖态→全还原）
+                menu.Items.Add("收拢 / 还原桌面", null, (_, _) => controller.Dispatcher.BeginInvoke(new Action(() => controller.OnHotKey(HotKeys.IdTidy))));
                 menu.Items.Add("启动台", null, (_, _) => controller.Dispatcher.BeginInvoke(new Action(() => controller.EnterLauncher())));
-                menu.Items.Add("设置…", null, (_, _) => { /* M6.4 */ }).Enabled = false;
+                menu.Items.Add("固定到任务栏指南…", null, (_, _) => controller.Dispatcher.BeginInvoke(new Action(() =>
+                    new TrayGuideWindow().Show())));
+                menu.Items.Add("设置…", null, (_, _) => controller.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (settingsWindow != null) { settingsWindow.Activate(); return; }
+                    settingsWindow = new SettingsWindow();
+                    settingsWindow.HotkeysChanged += () =>
+                    {
+                        // 改键即时重注册（Stop 后用新配置 Start；Pressed 回调已在 Start 时挂接）
+                        var s2 = Settings.Current;
+                        hotkeys.Stop();
+                        hotkeys.Start((s2.LauncherKeyCode, s2.LauncherModifiers), (s2.TidyKeyCode, s2.TidyModifiers));
+                    };
+                    settingsWindow.Closed += (_, _) => settingsWindow = null;
+                    settingsWindow.Show();
+                })));
                 menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
                 menu.Items.Add("退出", null, (_, _) => app.Dispatcher.BeginInvoke(new Action(() => app.Shutdown())));
                 tray.ContextMenuStrip = menu;
@@ -61,7 +83,7 @@ namespace DeskHush
                     if (e.Button == System.Windows.Forms.MouseButtons.Left)
                         controller.Dispatcher.BeginInvoke(new Action(() =>
                         {
-                            if (controller.State == Controller.AppState.Launcher) controller.ExitLauncher();
+                            if (controller.State == Controller.AppState.Launcher) controller.ExitLauncher(backToTidy: true);
                             else controller.EnterLauncher();
                         }));
                 };

@@ -33,6 +33,7 @@ namespace DeskHush
                     CheckHotkeys();
                     CheckAppIndex();
                     CheckLauncherModel();
+                    CheckM64Logic();
                 }
                 catch (Exception ex) { failure = ex; }
             });
@@ -117,11 +118,26 @@ namespace DeskHush
                 Check("覆盖窗 WS_EX_TOOLWINDOW", false, "遮罩未显示（无头环境壁纸窗未创建）");
 
             ctl.ExitTidy();
-            Check("Esc 退出收拢", ctl.State == Controller.AppState.Normal && !ctl.OverlayVisible);
+            Check("退出收拢", ctl.State == Controller.AppState.Normal && !ctl.OverlayVisible);
             Check("重复退出幂等", ctl.State == Controller.AppState.Normal);
 
             // 桌面无损复核：收拢前后进程不持有任何用户文件句柄（本实现零写盘，断言退出即恢复）
             Check("遮罩关闭窗口清零", !ctl.OverlayVisible);
+
+            // M6.5 撤场语义：启动台收起 → 回收拢态（对齐 Mac）；收拢热键 → 全还原
+            if (ctl.EnterLauncher())
+            {
+                Check("启动台进入", ctl.State == Controller.AppState.Launcher && ctl.OverlayVisible);
+                ctl.ExitLauncher(backToTidy: true);
+                Check("启动台收起→回收拢态", ctl.State == Controller.AppState.Tidy && ctl.OverlayVisible);
+                ctl.EnterLauncher();
+                ctl.ExitLauncher(backToTidy: false);
+                Check("启动台全还原→Normal", ctl.State == Controller.AppState.Normal && !ctl.OverlayVisible);
+            }
+            else
+            {
+                Check("启动台进入", false, "无头环境网格窗未创建");
+            }
         }
 
         // 4. 热键：线程注册/注销
@@ -200,6 +216,29 @@ namespace DeskHush
                 && LauncherModel.Filter(MakeEntries("Notepad", "Notepad++", "记事本"), "  note  ").Count == 2);
             Check("AUMID 判定", LauncherModel.IsUwpKey("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
                 && !LauncherModel.IsUwpKey(@"C:\Program Files\App\app.exe"));
+        }
+
+        /// <summary>M6.4 纯逻辑：开机启动注册表往返（独立测试键名，不碰真实开机项）+ 热键描述。</summary>
+        static void CheckM64Logic()
+        {
+            Line("[7] M6.4 设置/自检纯逻辑");
+            const string testValue = "DeskHushSelfTest";
+            try
+            {
+                AutoStart.SetEnabled(true, testValue);
+                Check("开机启动注册", AutoStart.IsEnabled(testValue) && (AutoStart.Read(testValue)?.StartsWith("\"") ?? false));
+                AutoStart.SetEnabled(false, testValue);
+                Check("开机启动注销", !AutoStart.IsEnabled(testValue));
+            }
+            catch (Exception ex)
+            {
+                Check("开机启动注册表往返", false, "异常 " + ex.GetType().Name);
+            }
+
+            // HotkeyBox.Describe：MOD 位组合 → 人读文本（MOD_CONTROL=2, MOD_ALT=1, MOD_SHIFT=4）
+            Check("热键描述", SettingsWindow.HotkeyBox.Describe(0x20, 3) == "Ctrl+Alt+Space"
+                && SettingsWindow.HotkeyBox.Describe(0x48, 3) == "Ctrl+Alt+H"
+                && SettingsWindow.HotkeyBox.Describe(0x48, 4) == "Shift+H");
         }
 
         static List<IndexEntry> MakeEntries(params string[] names)

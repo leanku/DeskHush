@@ -6,10 +6,11 @@ using System.Windows.Threading;
 namespace DeskHush
 {
     /// <summary>
-    /// 应用状态机（M6.3 三态，对齐 Mac main/Tidy/Launcher 语义）：
-    /// Normal → Tidy（收拢：每屏铺模糊壁纸遮罩，无网格）
+    /// 应用状态机（M6.3 三态 + M6.5 撤场语义对齐 Mac）：
+    /// Normal → Tidy（收拢：每屏铺纯壁纸遮罩，无网格，点击不退出）
     /// Normal/Tidy → Launcher（遮罩 + 主屏启动台网格，可交互）
-    /// Launcher/Tidy → Normal。状态切换是全局唯一入口，托盘/热键/遮罩回调都走这里。
+    /// Launcher 收起（Esc/启动成功/启动台热键）→ **回到 Tidy**（Mac：收起后回到收拢态，不是还原桌面）；
+    /// 收拢热键在任意覆盖态 → 全还原到 Normal。托盘/热键/遮罩回调统一走这里。
     /// </summary>
     public sealed class Controller
     {
@@ -27,15 +28,15 @@ namespace DeskHush
         public Controller(Dispatcher dispatcher)
         {
             this.dispatcher = dispatcher;
-            // 遮罩上的退出请求（Esc / 点击遮罩）→ 按当前状态撤场
+            // 遮罩上的退出请求（Esc 兜底）→ 按当前状态撤场
             overlay.TidyExitRequested += () => dispatcher.BeginInvoke(new Action(() =>
             {
                 if (State == AppState.Tidy) ExitTidy();
-                else if (State == AppState.Launcher) ExitLauncher();
+                else if (State == AppState.Launcher) ExitLauncher(backToTidy: false);
             }));
         }
 
-        /// <summary>收拢：全屏铺遮罩。全屏独占/演示模式跳过（防误触红线）。</summary>
+        /// <summary>收拢：全屏铺纯壁纸遮罩。全屏独占/演示模式跳过（防误触红线）。</summary>
         public bool EnterTidy()
         {
             if (State != AppState.Normal) return true;
@@ -62,8 +63,8 @@ namespace DeskHush
             overlay.ShowTidy(screens);   // Tidy 态复用已显示的遮罩
             var s0 = screens[0];
             var win = new LauncherView(s0.pxW, s0.pxH, s0.dipX, s0.dipY, s0.dipW, s0.dipH);
-            win.ExitRequested += () => dispatcher.BeginInvoke(new Action(() => ExitLauncher()));
-            win.Closed += (_, _) => { if (State == AppState.Launcher) ExitLauncher(); };
+            win.ExitRequested += () => dispatcher.BeginInvoke(new Action(() => ExitLauncher(backToTidy: true)));
+            win.Closed += (_, _) => { if (State == AppState.Launcher) ExitLauncher(backToTidy: true); };
             launcher = win;
             State = AppState.Launcher;
             win.Show();
@@ -71,43 +72,41 @@ namespace DeskHush
             return true;
         }
 
-        /// <summary>退出启动台：撤网格 + 撤遮罩，回 Normal。</summary>
-        public void ExitLauncher()
+        /// <summary>
+        /// 退出启动台。
+        /// backToTidy=true（Esc / 启动成功 / 启动台热键）：保留收拢遮罩，回 Tidy——对齐 Mac「收起后回到收拢态」。
+        /// backToTidy=false（收拢热键 / 遮罩退出路径）：全还原到 Normal。
+        /// </summary>
+        public void ExitLauncher(bool backToTidy)
         {
             if (State != AppState.Launcher) return;
             var win = launcher;
             launcher = null;
-            State = AppState.Normal;   // 先置位再 Close，避免 Closed 回调递归
+            State = backToTidy ? AppState.Tidy : AppState.Normal;   // 先置位再 Close，避免 Closed 回调递归
             if (win != null) win.Close();
-            overlay.HideTidy();
+            if (!backToTidy) overlay.HideTidy();
         }
 
-        /// <summary>热键分发：启动台键切换启动台，收拢键切换遮罩。</summary>
+        /// <summary>热键分发：启动台键切换启动台（收起回收拢态），收拢键 toggle 收拢（覆盖态全还原）。</summary>
         public void OnHotKey(int id)
         {
             if (id == HotKeys.IdLauncher)
             {
-                if (State == AppState.Normal || State == AppState.Tidy) EnterLauncher();
-                else ExitLauncher();
+                if (State == AppState.Launcher) ExitLauncher(backToTidy: true);
+                else EnterLauncher();
             }
             else if (id == HotKeys.IdTidy)
             {
-                if (State == AppState.Normal) EnterTidy();
-                else ExitLauncherIfThenTidy();
+                if (State == AppState.Launcher) ExitLauncher(backToTidy: false);   // 收拢键=全还原（Mac tidyOff 先收启动台）
+                else if (State == AppState.Tidy) ExitTidy();
+                else EnterTidy();
             }
-        }
-
-        /// <summary>收拢键在 Launcher 态：先撤启动台直接回 Normal（对齐 Mac：热键互切即全撤）。</summary>
-        void ExitLauncherIfThenTidy()
-        {
-            if (State == AppState.Launcher) { ExitLauncher(); return; }
-            ExitTidy();
         }
 
         /// <summary>托盘菜单/程序退出前清理。</summary>
         public void Shutdown()
         {
-            if (State == AppState.Launcher) ExitLauncher();
+            if (State == AppState.Launcher) ExitLauncher(backToTidy: false);
             else ExitTidy();
         }
 
