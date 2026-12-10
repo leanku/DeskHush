@@ -40,7 +40,7 @@ namespace DeskHush
 
             stack.Children.Add(new TextBlock
             {
-                Text = "把 DeskHush 固定到任务栏",
+                Text = Strings.T("Guide.Title"),
                 FontSize = 15,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = new SolidColorBrush(textFg),
@@ -49,12 +49,8 @@ namespace DeskHush
 
             // 文案定案（2026-12-09 真机反馈）：托盘图标拖不成左侧应用按钮（任何 Windows 版本均不支持），
             // 主路径改为「固定 exe」；拖拽托盘图标仅 Win11 有效且只能落在时钟右侧托盘区，注明以免误导。
-            stack.Children.Add(Step("1",
-                "在资源管理器中找到 DeskHush.exe，右键选择「固定到任务栏」（或把 exe 文件直接拖到任务栏上松手）——和固定 Chrome 等应用一样。之后点击任务栏图标即启动 DeskHush；已在运行时再点击 = 呼出 / 收起启动台。",
-                textFg, subFg));
-            stack.Children.Add(Step("2",
-                "若想让运行图标常驻右下角托盘：点任务栏右下角的 ^（隐藏图标区），按住 DeskHush 图标拖到时钟右侧的托盘区松手（仅 Windows 11，不能拖到左侧应用区）；或打开 Windows 设置 → 个性化 → 任务栏 → 其他系统托盘图标，把 DeskHush 设为「开」。",
-                textFg, subFg));
+            stack.Children.Add(Step("1", Strings.T("Guide.Step1"), textFg, subFg));
+            stack.Children.Add(Step("2", Strings.T("Guide.Step2"), textFg, subFg));
 
             var buttons = new StackPanel
             {
@@ -65,7 +61,7 @@ namespace DeskHush
 
             var openSettings = new Button
             {
-                Content = "打开任务栏设置",
+                Content = Strings.T("Guide.OpenTaskbar"),
                 Padding = new Thickness(12, 5, 12, 5),
                 Background = new SolidColorBrush(accent),
                 Foreground = Brushes.White,
@@ -85,7 +81,7 @@ namespace DeskHush
 
             var dismiss = new Button
             {
-                Content = "知道了",
+                Content = Strings.T("Guide.Ok"),
                 Padding = new Thickness(12, 5, 12, 5),
                 Margin = new Thickness(8, 0, 0, 0),
                 Cursor = Cursors.Hand,

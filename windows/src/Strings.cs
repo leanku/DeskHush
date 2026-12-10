@@ -1,0 +1,253 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+
+namespace DeskHush
+{
+    /// <summary>
+    /// 本地化骨架（v1.0 P0，tech-design §9.1）：zh/en 双字典 + 运行时解析。
+    /// 实现采用静态类而非 WPF ResourceDictionary——自检可 headless 直测两字典
+    /// key 集合一致性（防漏译），且免去资源键运行时解析开销。
+    /// 语言键 `language`：auto（按系统 UI 文化 zh* → zh，否则 en）/ zh / en；
+    /// 语言切换采用重建 UI 策略（设置窗重建 BuildUI / 托盘菜单每次重建 / 启动台占位即刷）。
+    /// </summary>
+    public static class Strings
+    {
+        static readonly Dictionary<string, string> Zh = new()
+        {
+            ["Settings.Title"] = "DeskHush 设置",
+            ["Section.General"] = "通用",
+            ["Section.Launcher"] = "启动台",
+            ["Section.Desktop"] = "桌面",
+            ["Section.Hotkeys"] = "快捷键",
+            ["General.Autostart"] = "开机启动",
+            ["General.TidyOnLaunch"] = "启动时直接进入收拢态",
+            ["General.Language"] = "语言",
+            ["Language.Auto"] = "跟随系统",
+            ["General.OpenLogs"] = "打开日志目录",
+            ["General.Logs"] = "日志",
+            ["General.SelfTest"] = "自检",
+            ["General.SelfTestRunning"] = "自检中…",
+            ["SelfTest.Title"] = "自检报告",
+            ["SelfTest.OpenFile"] = "打开报告文件",
+            ["SelfTest.Close"] = "关闭",
+            ["Launcher.Content"] = "内容",
+            ["DisplayMode.All"] = "全部",
+            ["DisplayMode.AppsOnly"] = "仅应用",
+            ["DisplayMode.FilesOnly"] = "仅文件",
+            ["Launcher.HideNoShortcut"] = "隐藏无桌面快捷方式的应用",
+            ["Launcher.ShowAppNames"] = "显示应用名称",
+            ["Launcher.Layout"] = "排列",
+            ["Layout.Follow"] = "跟随启动台",
+            ["Layout.Grid"] = "网格",
+            ["Layout.Honeycomb"] = "蜂窝",
+            ["Layout.Ring"] = "圆环",
+            ["Layout.Shelf"] = "搁架",
+            ["Layout.Sphere"] = "星球",
+            ["Launcher.Transition"] = "过渡",
+            ["Transition.Veil"] = "面纱",
+            ["Transition.Zoom"] = "纵深",
+            ["Transition.Blinds"] = "折叠",
+            ["Transition.Hush"] = "屏息",
+            ["Launcher.IconSize"] = "图标大小",
+            ["Size.Small"] = "小",
+            ["Size.Medium"] = "中",
+            ["Size.Large"] = "大",
+            ["Launcher.BackgroundDim"] = "背景压暗",
+            ["Launcher.BackgroundBlur"] = "背景模糊",
+            ["Blur.Light"] = "轻",
+            ["Blur.Medium"] = "中",
+            ["Blur.Heavy"] = "重",
+            ["Launcher.Rescan"] = "重新扫描应用与图标",
+            ["Launcher.Scanning"] = "扫描中…",
+            ["Launcher.Index"] = "索引",
+            ["Launcher.Search"] = "搜索",
+            ["Desktop.ShelfEnabled"] = "收拢时显示钉选条目",
+            ["Desktop.Presentation"] = "桌面呈现",
+            ["Desktop.PresentationLayout"] = "静态排列",
+            ["Desktop.PresentationDance"] = "跳舞",
+            ["Desktop.PresentationGame"] = "游戏",
+            ["Desktop.Layout"] = "桌面排列",
+            ["Desktop.DanceMode"] = "舞动作",
+            ["Dance.Line"] = "列队",
+            ["Dance.Wave"] = "人浪",
+            ["Dance.Popping"] = "机械舞",
+            ["Dance.Flash"] = "闪身步",
+            ["Dance.Snake"] = "贪吃蛇",
+            ["Snake.PlayMode"] = "操作方式",
+            ["Snake.PlayAI"] = "自由演示",
+            ["Snake.PlayHuman"] = "自己玩",
+            ["Dance.Amplitude"] = "幅度",
+            ["Dance.Speed"] = "速度",
+            ["Dance.Pause"] = "暂停舞步",
+            ["Dance.Resume"] = "继续舞步",
+            ["Dance.Reset"] = "还原",
+            ["Dance.IconSize"] = "图标大小",
+            ["Dance.IconCount"] = "图标个数",
+            ["Dance.CountAll"] = "全部",
+            ["Desktop.Labels"] = "显示名称标签",
+            ["Desktop.ShowAll"] = "显示全部应用与文件",
+            ["Hotkeys.Launcher"] = "启动台热键",
+            ["Hotkeys.Tidy"] = "收拢热键",
+            ["Hotkeys.Note"] = "所有改动即时保存并生效。点击热键框后按下新组合键完成录制，按 Esc 取消。",
+            ["Hotkeys.Recording"] = "按下新组合键…",
+            ["Hotkeys.NeedModifier"] = "需含 Ctrl/Alt/Shift/Win 修饰键",
+            ["Section.About"] = "关于",
+            ["General.ResetDefaults"] = "复原默认配置",
+            ["General.ResetConfirm"] = "将所有设置恢复为默认值？此操作不可撤销。",
+            ["About.Tagline"] = "让桌面安静下来",
+            ["About.Version"] = "版本",
+            ["About.Author"] = "作者",
+            ["About.AuthorValue"] = "Leanku",
+            ["About.Homepage"] = "项目主页",
+            ["About.HomepageValue"] = "https://github.com/leanku/DeskHush",
+            ["About.Contact"] = "联系",
+            ["About.ContactValue"] = "leanku@hotmail.com",
+            ["About.License"] = "许可",
+            ["About.LicenseValue"] = "MIT License",
+            ["About.Copyright"] = "© 2026 Leanku · DeskHush",
+            ["Tray.Tidy"] = "收拢 / 还原桌面",
+            ["Tray.Launcher"] = "启动台",
+            ["Tray.PinGuide"] = "固定到任务栏指南…",
+            ["Tray.Settings"] = "设置…",
+            ["Tray.Quit"] = "退出",
+            ["Guide.Title"] = "把 DeskHush 固定到任务栏",
+            ["Guide.Step1"] = "在资源管理器中找到 DeskHush.exe，右键选择「固定到任务栏」（或把 exe 文件直接拖到任务栏上松手）——和固定 Chrome 等应用一样。之后点击任务栏图标即启动 DeskHush；已在运行时再点击 = 呼出 / 收起启动台。",
+            ["Guide.Step2"] = "若想让运行图标常驻右下角托盘：点任务栏右下角的 ^（隐藏图标区），按住 DeskHush 图标拖到时钟右侧的托盘区松手（仅 Windows 11，不能拖到左侧应用区）；或打开 Windows 设置 → 个性化 → 任务栏 → 其他系统托盘图标，把 DeskHush 设为「开」。",
+            ["Guide.OpenTaskbar"] = "打开任务栏设置",
+            ["Guide.Ok"] = "知道了",
+            ["Crash.Message"] = "DeskHush 遇到错误，已自动恢复运行。\n详情见日志：{0}\n\n{1}",
+        };
+
+        static readonly Dictionary<string, string> En = new()
+        {
+            ["Settings.Title"] = "DeskHush Settings",
+            ["Section.General"] = "General",
+            ["Section.Launcher"] = "Launcher",
+            ["Section.Desktop"] = "Desktop",
+            ["Section.Hotkeys"] = "Shortcuts",
+            ["General.Autostart"] = "Launch at login",
+            ["General.TidyOnLaunch"] = "Start tucked on launch",
+            ["General.Language"] = "Language",
+            ["Language.Auto"] = "System",
+            ["General.OpenLogs"] = "Open log folder",
+            ["General.Logs"] = "Logs",
+            ["General.SelfTest"] = "Self-test",
+            ["General.SelfTestRunning"] = "Running…",
+            ["SelfTest.Title"] = "Self-test report",
+            ["SelfTest.OpenFile"] = "Open report file",
+            ["SelfTest.Close"] = "Close",
+            ["Launcher.Content"] = "Content",
+            ["DisplayMode.All"] = "All",
+            ["DisplayMode.AppsOnly"] = "Apps only",
+            ["DisplayMode.FilesOnly"] = "Files only",
+            ["Launcher.HideNoShortcut"] = "Hide apps without desktop shortcuts",
+            ["Launcher.ShowAppNames"] = "Show app names",
+            ["Launcher.Layout"] = "Layout",
+            ["Layout.Follow"] = "Follow launcher",
+            ["Layout.Grid"] = "Grid",
+            ["Layout.Honeycomb"] = "Honeycomb",
+            ["Layout.Ring"] = "Ring",
+            ["Layout.Shelf"] = "Shelf",
+            ["Layout.Sphere"] = "Sphere",
+            ["Launcher.Transition"] = "Transition",
+            ["Transition.Veil"] = "Veil",
+            ["Transition.Zoom"] = "Zoom",
+            ["Transition.Blinds"] = "Blinds",
+            ["Transition.Hush"] = "Hush",
+            ["Launcher.IconSize"] = "Icon size",
+            ["Size.Small"] = "Small",
+            ["Size.Medium"] = "Medium",
+            ["Size.Large"] = "Large",
+            ["Launcher.BackgroundDim"] = "Background dim",
+            ["Launcher.BackgroundBlur"] = "Background blur",
+            ["Blur.Light"] = "Light",
+            ["Blur.Medium"] = "Medium",
+            ["Blur.Heavy"] = "Heavy",
+            ["Launcher.Rescan"] = "Rescan apps & icons",
+            ["Launcher.Scanning"] = "Scanning…",
+            ["Launcher.Index"] = "Index",
+            ["Launcher.Search"] = "Search",
+            ["Desktop.ShelfEnabled"] = "Show pinned items when tucked",
+            ["Desktop.Presentation"] = "Desktop presentation",
+            ["Desktop.PresentationLayout"] = "Static layout",
+            ["Desktop.PresentationDance"] = "Dance",
+            ["Desktop.PresentationGame"] = "Game",
+            ["Desktop.Layout"] = "Desktop layout",
+            ["Desktop.DanceMode"] = "Dance move",
+            ["Dance.Line"] = "Line",
+            ["Dance.Wave"] = "Wave",
+            ["Dance.Popping"] = "Popping",
+            ["Dance.Flash"] = "Dodge Step",
+            ["Dance.Snake"] = "Snake",
+            ["Snake.PlayMode"] = "Play mode",
+            ["Snake.PlayAI"] = "Free demo",
+            ["Snake.PlayHuman"] = "Play yourself",
+            ["Dance.Amplitude"] = "Amplitude",
+            ["Dance.Speed"] = "Speed",
+            ["Dance.Pause"] = "Pause dance",
+            ["Dance.Resume"] = "Resume dance",
+            ["Dance.Reset"] = "Reset",
+            ["Dance.IconSize"] = "Icon size",
+            ["Dance.IconCount"] = "Icon count",
+            ["Dance.CountAll"] = "All",
+            ["Desktop.Labels"] = "Show name labels",
+            ["Desktop.ShowAll"] = "Show all apps & files",
+            ["Hotkeys.Launcher"] = "Launcher hotkey",
+            ["Hotkeys.Tidy"] = "Tidy hotkey",
+            ["Hotkeys.Note"] = "All changes apply instantly; click a hotkey box and press the new combination to record, Esc to cancel.",
+            ["Hotkeys.Recording"] = "Press a new combination…",
+            ["Hotkeys.NeedModifier"] = "Must include Ctrl/Alt/Shift/Win",
+            ["Section.About"] = "About",
+            ["General.ResetDefaults"] = "Restore defaults",
+            ["General.ResetConfirm"] = "Restore all settings to their default values? This cannot be undone.",
+            ["About.Tagline"] = "Keep your desktop quiet",
+            ["About.Version"] = "Version",
+            ["About.Author"] = "Author",
+            ["About.AuthorValue"] = "Leanku",
+            ["About.Homepage"] = "Project",
+            ["About.HomepageValue"] = "https://github.com/leanku/DeskHush",
+            ["About.Contact"] = "Contact",
+            ["About.ContactValue"] = "leanku@hotmail.com",
+            ["About.License"] = "License",
+            ["About.LicenseValue"] = "MIT License",
+            ["About.Copyright"] = "© 2026 Leanku · DeskHush",
+            ["Tray.Tidy"] = "Tidy / restore desktop",
+            ["Tray.Launcher"] = "Launcher",
+            ["Tray.PinGuide"] = "Pin to taskbar guide…",
+            ["Tray.Settings"] = "Settings…",
+            ["Tray.Quit"] = "Quit",
+            ["Guide.Title"] = "Pin DeskHush to the taskbar",
+            ["Guide.Step1"] = "Find DeskHush.exe in File Explorer, right-click and choose \"Pin to taskbar\" (or drag the exe file onto the taskbar) — just like pinning Chrome. Clicking the pinned icon launches DeskHush; if it is already running, clicking again toggles the launcher.",
+            ["Guide.Step2"] = "To keep the running icon visible in the tray: click the ^ near the clock, hold the DeskHush icon and drop it on the tray area right of the clock (Windows 11 only, it cannot be dragged to the left app area); or open Windows Settings → Personalization → Taskbar → Other system tray icons and turn DeskHush on.",
+            ["Guide.OpenTaskbar"] = "Open taskbar settings",
+            ["Guide.Ok"] = "Got it",
+            ["Crash.Message"] = "DeskHush hit an error and recovered automatically.\nDetails in log: {0}\n\n{1}",
+        };
+
+        /// <summary>自检注入点：覆盖语言解析（null = 按 Settings.Language 正常解析）。</summary>
+        public static string? LanguageOverride;
+
+        /// <summary>当前生效语言（"zh" / "en"；auto 按系统 UI 文化解析）。</summary>
+        public static string Current =>
+            LanguageOverride ?? (Settings.Current.Language == "en" || Settings.Current.Language == "zh"
+                ? Settings.Current.Language
+                : CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh" ? "zh" : "en");
+
+        /// <summary>取文案：缺失时回落 zh 字典，仍缺失返回 key（显式可查）。</summary>
+        public static string T(string key)
+        {
+            var d = Current == "en" ? En : Zh;
+            return d.TryGetValue(key, out var s) ? s : Zh.TryGetValue(key, out var z) ? z : key;
+        }
+
+        /// <summary>两字典 key 集合是否一致（自检断言用，防漏译）。</summary>
+        public static bool KeysConsistent()
+        {
+            if (Zh.Count != En.Count) return false;
+            foreach (var k in Zh.Keys)
+                if (!En.ContainsKey(k)) return false;
+            return true;
+        }
+    }
+}

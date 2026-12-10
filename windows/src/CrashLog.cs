@@ -11,10 +11,11 @@ namespace DeskHush
     /// </summary>
     public static class CrashLog
     {
-        static readonly string Path =
+        public static string LogDir =>
             System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "DeskHush", "crash.log");
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskHush");
+        static readonly string Path =
+            System.IO.Path.Combine(LogDir, "crash.log");
 
         public static void Attach(Application app)
         {
@@ -24,7 +25,7 @@ namespace DeskHush
                 try
                 {
                     MessageBox.Show(
-                        "DeskHush 遇到错误，已自动恢复运行。\n详情见日志：" + Path + "\n\n" + e.Exception.Message,
+                        string.Format(Strings.T("Crash.Message"), Path, e.Exception.Message),
                         "DeskHush", MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
                 catch { }
