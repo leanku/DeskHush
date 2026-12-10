@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace DeskHush
 {
@@ -20,14 +21,24 @@ namespace DeskHush
         public bool LaunchAtLogin { get; set; } = false;
         public bool TidyOnLaunch { get; set; } = true;
         public bool MenuBarResident { get; set; } = true;
+        public string Language { get; set; } = "auto";            // auto（按系统 zh* → zh）/ zh / en
 
-        // 桌面显示（钉选层 + 动效，键位对齐 Mac desktopShelf*/desktopMotion*）
+        // 桌面显示（钉选层 + 呈现，键位对齐 Mac desktopShelf*；呈现二选一 §8.10）
         public bool DesktopShelfEnabled { get; set; } = true;
-        public string DesktopShelfLayout { get; set; } = "follow";
+        public string DesktopPresentation { get; set; } = "layout"; // layout = 静态排列 / dance = 跳舞（互斥）
+        public string DesktopShelfLayout { get; set; } = "follow"; // follow = 跟随启动台当前排列（仅 layout 呈现）
+        public string DesktopDanceMode { get; set; } = "line";     // 舞动作（仅 dance 呈现；注册表解析回落 line）
+        public string DesktopSnakePlay { get; set; } = "ai";       // 贪吃蛇操作方式（仅 game 呈现）：ai = AI 演示 / human = 自己玩
+        /// <summary>跳舞暂停（冻结当前姿势）。会话级瞬时状态：不持久化（2026-12-10 修——
+        /// 持久化会让换包/重启后一启动就冻结，用户误以为舞动作坏了）。</summary>
+        [JsonIgnore]
+        public bool DesktopDancePaused { get; set; } = false;
+        public double DesktopDanceAmplitude { get; set; } = 1.0;   // 舞幅度倍率 0.5~2.0
+        public double DesktopDanceSpeed { get; set; } = 1.0;       // 舞速度倍率 0.5~2.0（作用于节拍推进）
+        public double DesktopDanceIconSize { get; set; } = 1.0;    // 跳舞图标大小倍率 0.5~1.5（§8.11）
+        public int DesktopDanceIconCount { get; set; } = 0;        // 跳舞图标个数上限 0=全部（§8.11）
         public bool DesktopShelfLabels { get; set; } = true;
         public bool DesktopShelfShowAll { get; set; } = false;
-        public bool DesktopMotionEnabled { get; set; } = false;        // 桌面动效总开关（默认关）
-        public string DesktopMotionIntensity { get; set; } = "medium"; // light / medium / strong
 
         // 启动台 · 内容
         public string DisplayMode { get; set; } = "all";
@@ -108,12 +119,19 @@ namespace DeskHush
                     LaunchAtLogin = Bool("launchAtLogin", defaults.LaunchAtLogin),
                     TidyOnLaunch = Bool("tidyOnLaunch", defaults.TidyOnLaunch),
                     MenuBarResident = Bool("menuBarResident", defaults.MenuBarResident),
+                    Language = Str("language", defaults.Language),
                     DesktopShelfEnabled = Bool("desktopShelfEnabled", defaults.DesktopShelfEnabled),
+                    DesktopPresentation = Str("desktopPresentation", defaults.DesktopPresentation),
                     DesktopShelfLayout = Str("desktopShelfLayout", defaults.DesktopShelfLayout),
+                    DesktopDanceMode = Str("desktopDanceMode", defaults.DesktopDanceMode),
+                    DesktopSnakePlay = Str("desktopSnakePlay", defaults.DesktopSnakePlay),
+                    // DesktopDancePaused 故意不读盘：会话级瞬时状态，重启永远从「继续」开始
+                    DesktopDanceAmplitude = Dbl("desktopDanceAmplitude", defaults.DesktopDanceAmplitude),
+                    DesktopDanceSpeed = Dbl("desktopDanceSpeed", defaults.DesktopDanceSpeed),
+                    DesktopDanceIconSize = Dbl("desktopDanceIconSize", defaults.DesktopDanceIconSize),
+                    DesktopDanceIconCount = Int("desktopDanceIconCount", defaults.DesktopDanceIconCount),
                     DesktopShelfLabels = Bool("desktopShelfLabels", defaults.DesktopShelfLabels),
                     DesktopShelfShowAll = Bool("desktopShelfShowAll", defaults.DesktopShelfShowAll),
-                    DesktopMotionEnabled = Bool("desktopMotionEnabled", defaults.DesktopMotionEnabled),
-                    DesktopMotionIntensity = Str("desktopMotionIntensity", defaults.DesktopMotionIntensity),
                     DisplayMode = Str("displayMode", defaults.DisplayMode),
                     HideNoShortcutApps = Bool("hideNoShortcutApps", defaults.HideNoShortcutApps),
                     ShowAppNames = Bool("showAppNames", defaults.ShowAppNames),

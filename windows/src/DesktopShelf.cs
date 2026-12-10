@@ -9,59 +9,119 @@ namespace DeskHush
 {
     /// <summary>
     /// 桌面钉选层（Mac DesktopShelfView 平移，tech-design §8.6）：嵌在收拢遮罩窗壁纸之上的条目层。
-    /// 数据源 = AppIndex（app + desktopFile；ShowAll 开 = 全部，关 = DesktopStore 勾选清单）；
-    /// 排列复用五布局（follow = 启动台当前模式），度量与启动台同款（M4.3 交互与视觉对齐）。
+    /// 数据源 = AppIndex（app + desktopFile；ShowAll 开 = 全部，关 = DesktopStore 勾选清单），
+    /// 基础过滤与启动台对齐（显示模式 + 隐藏无桌面快捷方式，2026-12-10 定案）。
+    /// 呈现二选一（tech-design §8.10，2026-12-10 定稿）：
+    ///   layout = 五布局静态排布（follow = 启动台当前模式）；dance = DanceStage 编舞跳舞。
     /// 语境 = 桌面：单击选中、双击打开（双路启动，对齐 LauncherView.Launch）。
+    /// 宿主必须是 Grid：布局根需要被拉伸到全视口（Canvas 不拉伸子元素 → ActualWidth 恒 0）。
     /// </summary>
-    public sealed class DesktopShelfHost : Canvas
+    public sealed class DesktopShelfHost : Grid
     {
         ILauncherLayout? layout;
+        DanceStage? dance;
         (string mode, bool labels)? lastConfig;
-        readonly DesktopMotionEngine motion;
-
-        public DesktopShelfHost()
-        {
-            // 动效引擎：坐标基准 = 本宿主，格子实时取自当前布局（跟随重建）
-            motion = new DesktopMotionEngine(this, () => layout?.VisibleCells);
-        }
+        // 空态提示已删（§8.27）：收拢 = 干净桌面，钉选空即正确状态；引导走托盘钉选引导窗
+        Func<bool>? occlusionProbe;
 
         /// <summary>附加遮挡判定（遮罩窗注入：前台全屏他进程窗口覆盖本屏）。</summary>
-        public Func<bool>? MotionExtraOcclusion { set => motion.ExtraOcclusion = value; }
+        public Func<bool>? OcclusionProbe
+        {
+            set
+            {
+                occlusionProbe = value;
+                if (dance != null) dance.ExtraOcclusion = value;
+            }
+        }
 
-        /// <summary>上屏：启动动效驱动（遮罩窗可见时调用；重复调用无害）。</summary>
-        public void OnShown() => motion.Start();
+        /// <summary>上屏（遮罩窗可见时调用；重复调用无害）。</summary>
+        public void OnShown() => dance?.SetVisible(true);
 
-        /// <summary>下屏：完全停止动效（停帧订阅 + 复位变换）。</summary>
-        public void OnHidden() => motion.Stop();
+        /// <summary>下屏：停帧归位。</summary>
+        public void OnHidden() => dance?.SetVisible(false);
 
-        /// <summary>数据装配 + 布局重建（设置/索引/钉选清单变更时调用；UI 线程）。</summary>
+        /// <summary>数据装配 + 呈现重建（设置/索引/钉选清单变更时调用；UI 线程）。</summary>
         public void Refresh()
         {
             var s = Settings.Current;
             if (!s.DesktopShelfEnabled) { Clear(); return; }
 
-            var baseEntries = AppIndex.Entries
-                .Where(e => e.Kind == "app" || e.Kind == "desktopFile")
-                .ToList();
+            // 内容与启动台对齐（2026-12-10 用户定案）：先套用与启动台相同的基础过滤
+            // （显示模式 all/appsOnly/filesOnly + 隐藏无桌面快捷方式的应用），再叠加钉选语义
+            var baseEntries = LauncherModel.FilterByDisplayMode(
+                AppIndex.Entries.Where(e => e.Kind == "app" || e.Kind == "desktopFile").ToList(),
+                s.DisplayMode);
+            if (s.HideNoShortcutApps) baseEntries = LauncherModel.HideNoShortcut(baseEntries);
             var pinned = s.DesktopShelfShowAll
                 ? baseEntries
                 : baseEntries.Where(e => DesktopStore.ContainsVisible(e.Key)).ToList();
 
-            // 排列解析：follow = 启动台当前模式（对齐 Mac desktopShelfLayout == .follow）
-            string mode = s.DesktopShelfLayout == "follow"
-                ? LauncherModel.NormalizeLayoutMode(s.LayoutMode)
-                : LauncherModel.NormalizeLayoutMode(s.DesktopShelfLayout);
+            // Grid 顺序键重排（desktopShelfOrder：order 内的在前，其余按默认追加——
+            // 启动台拖拽排序落地后接线，届时手动序优先于桌面真实序）
+            var orderedKeys = DesktopStore.Applied(pinned.Select(e => e.Key).ToList());
+            var ordered = orderedKeys
+                .Select(k => pinned.FirstOrDefault(e => e.Key == k))
+                .Where(e => e != null)
+                .Select(e => e!)
+                .ToList();
+
+            // 桌面真实顺序（2026-12-10 定案）：跨进程读桌面 SysListView32 行优先顺序，
+            // 名称匹配重排（命中不上/读取失败 → 保持默认序）。排列与跳舞两种呈现共用。
+            ordered = ApplyDesktopOrder(ordered);
+
             bool labels = s.DesktopShelfLabels;
+            if (s.DesktopPresentation == "dance") BuildDance(ordered, labels);
+            else if (s.DesktopPresentation == "game") BuildDance(ordered, labels, "snake");   // §8.20：游戏 v1 = AI 贪吃蛇
+            else BuildLayout(ordered, labels);
+        }
+
+        // ---- 桌面真实顺序（2026-12-10 定案）：按原桌面图标阅读顺序重排 ----
+
+        /// <summary>名称匹配桌面图标顺序（Name 精确 → 去扩展名容错，桌面文件名默认不带扩展显示）；
+        /// 命不上的条目按默认序追加在末尾；读取失败原样返回。</summary>
+        static List<IndexEntry> ApplyDesktopOrder(List<IndexEntry> entries)
+        {
+            try
+            {
+                var labels = DesktopIconReader.ReadLabels();
+                if (labels == null || labels.Count == 0) return entries;
+
+                var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < labels.Count; i++)
+                    if (!rank.ContainsKey(labels[i])) rank[labels[i]] = i;
+
+                var keyed = new List<(IndexEntry Entry, int Ord)>();
+                var rest = new List<IndexEntry>();
+                foreach (var e in entries)
+                {
+                    if (rank.TryGetValue(e.Name, out int ord)) keyed.Add((e, ord));
+                    else if (rank.TryGetValue(System.IO.Path.GetFileNameWithoutExtension(e.Name), out ord))
+                        keyed.Add((e, ord));
+                    else rest.Add(e);
+                }
+                keyed.Sort((a, b) => a.Ord.CompareTo(b.Ord));
+                var result = keyed.Select(k => k.Entry).ToList();
+                result.AddRange(rest);
+                return result;
+            }
+            catch { return entries; }
+        }
+
+        // ---- 呈现一：静态排列（五布局复用） ----
+
+        void BuildLayout(List<IndexEntry> ordered, bool labels)
+        {
+            DisposeDance();
+
+            // 排列解析：follow = 启动台当前模式（对齐 Mac desktopShelfLayout == .follow）
+            string mode = Settings.Current.DesktopShelfLayout == "follow"
+                ? LauncherModel.NormalizeLayoutMode(Settings.Current.LayoutMode)
+                : LauncherModel.NormalizeLayoutMode(Settings.Current.DesktopShelfLayout);
 
             // 排列模式或标签开关变化 → 重建布局实例（无关变更只 Update 数据）
             if (layout == null || lastConfig!.Value.mode != mode || lastConfig!.Value.labels != labels)
             {
-                if (layout != null)
-                {
-                    layout.ActivateRequested -= OnActivate;
-                    layout.Dispose();
-                    Children.Clear();
-                }
+                DisposeLayout();
                 layout = LauncherView.MakeLayout(mode);
                 layout.DesktopContext = true;
                 layout.DesktopShowLabels = labels;
@@ -69,30 +129,58 @@ namespace DeskHush
                 Children.Add(layout.Root);
                 lastConfig = (mode, labels);
             }
+            layout.Update(ordered);
+        }
 
-            // Grid 顺序键重排（desktopShelfOrder：order 内的在前，其余按默认追加——
-            // 首版 order 恒空即默认序，启动台拖拽排序落地后接线）；几何排列布局保持索引序
-            var orderedKeys = DesktopStore.Applied(pinned.Select(e => e.Key).ToList());
-            var ordered = orderedKeys
-                .Select(k => pinned.FirstOrDefault(e => e.Key == k))
-                .Where(e => e != null)
-                .Select(e => e!)
-                .ToList();
-            layout!.Update(ordered);
+        // ---- 呈现二：跳舞（编舞舞台） ----
 
-            // 数据就绪（格子集合可能已变）：确保动效驱动与物理状态同步
-            motion.Start();
+        /// <summary>跳舞/游戏呈现装配（§8.20）：forceMode 非 null 时强制模式（game=snake），
+        /// 否则用设置的舞动作。</summary>
+        void BuildDance(List<IndexEntry> ordered, bool labels, string? forceMode = null)
+        {
+            DisposeLayout();
+            if (dance == null)
+            {
+                dance = new DanceStage();
+                dance.ActivateRequested += OnActivate;
+                dance.ExtraOcclusion = occlusionProbe;
+                Children.Add(dance);
+                if (IsVisible) dance.SetVisible(true);
+            }
+            dance.Rebuild(DanceCountLimit(ordered), forceMode ?? Settings.Current.DesktopDanceMode, labels);
+        }
+
+        /// <summary>跳舞图标个数上限（§8.11）：0=全部，&gt;0 截取前 N（顺序与原桌面一致的前 N 个）。</summary>
+        static List<IndexEntry> DanceCountLimit(List<IndexEntry> ordered)
+        {
+            int cnt = Settings.Current.DesktopDanceIconCount;
+            return cnt > 0 && ordered.Count > cnt ? ordered.Take(cnt).ToList() : ordered;
+        }
+
+        // ---- 空态提示已删（§8.27）：收拢 = 干净桌面，钉选空即正确状态；引导走托盘钉选引导窗 ----
+
+        void DisposeLayout()
+        {
+            if (layout == null) return;
+            layout.ActivateRequested -= OnActivate;
+            layout.Dispose();
+            Children.Remove(layout.Root);
+            layout = null;
+        }
+
+        void DisposeDance()
+        {
+            if (dance == null) return;
+            dance.ActivateRequested -= OnActivate;
+            dance.Dispose();
+            Children.Remove(dance);
+            dance = null;
         }
 
         void Clear()
         {
-            motion.Stop();
-            if (layout != null)
-            {
-                layout.ActivateRequested -= OnActivate;
-                layout.Dispose();
-                layout = null;
-            }
+            DisposeLayout();
+            DisposeDance();
             Children.Clear();
             lastConfig = null;
         }
@@ -100,11 +188,11 @@ namespace DeskHush
         /// <summary>双击打开：飞向屏幕中心淡出 → 双路启动（对齐 LauncherView.Launch；遮罩保持，无撤场语义）。</summary>
         void OnActivate(IndexEntry e)
         {
-            // 飞出动画（§8.8）：找同键格子；找不到/减少动效 → 引擎内直接启动
-            var cell = (layout?.VisibleCells ?? Array.Empty<FrameworkElement>())
-                .OfType<LayoutCell>()
-                .FirstOrDefault(c => c.Entry.Key == e.Key);
-            DesktopMotionEngine.FlyOut(cell, this, () => Launch(e));
+            var cell = dance?.FindCell(e.Key)
+                ?? (layout?.VisibleCells ?? Array.Empty<FrameworkElement>())
+                    .OfType<LayoutCell>()
+                    .FirstOrDefault(c => c.Entry.Key == e.Key);
+            LayoutCell.FlyOut(cell, this, () => Launch(e));
         }
 
         void Launch(IndexEntry e)

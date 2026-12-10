@@ -21,6 +21,7 @@ namespace DeskHush
         readonly OverlayController overlay = new();
         readonly Dispatcher dispatcher;
         LauncherView? launcher;
+        LauncherView? closingLauncher;   // 过渡退场中（真关未完成）的旧启动台窗
 
         /// <summary>UI 调度器（托盘/热键线程回调都 marshal 到这里）。</summary>
         public Dispatcher Dispatcher => dispatcher;
@@ -29,7 +30,7 @@ namespace DeskHush
         {
             this.dispatcher = dispatcher;
             // 桌面动效遮挡探针：启动台盖在桌面上时桌面层暂停动效（tech-design §8.8）
-            DesktopMotionEngine.LauncherVisible = () => State == AppState.Launcher;
+            DanceStage.LauncherVisible = () => State == AppState.Launcher;
             // 遮罩上的退出请求（Esc 兜底）→ 按当前状态撤场
             overlay.TidyExitRequested += () => dispatcher.BeginInvoke(new Action(() =>
             {
@@ -61,12 +62,24 @@ namespace DeskHush
         {
             if (State == AppState.Launcher) return true;
             if (HotKeys.FullscreenBlocked()) return false;
+            // 上一扇启动台还在过渡退场（动画播完才真关）：立即补关再开新窗——
+            // 否则新窗 Show 与旧窗 Close 同帧竞争，WPF CreateSourceWindow 会 NRE（2026-12-10 crash.log 实证）
+            if (closingLauncher != null)
+            {
+                var old = closingLauncher;
+                closingLauncher = null;
+                try { old.Close(); } catch { /* 已关 */ }
+            }
             var screens = OverlayController.ReadScreens();
             overlay.ShowTidy(screens);   // Tidy 态复用已显示的遮罩
             var s0 = screens[0];
             var win = new LauncherView(s0.pxW, s0.pxH, s0.dipX, s0.dipY, s0.dipW, s0.dipH);
             win.ExitRequested += () => dispatcher.BeginInvoke(new Action(() => ExitLauncher(backToTidy: true)));
-            win.Closed += (_, _) => { if (State == AppState.Launcher) ExitLauncher(backToTidy: true); };
+            win.Closed += (_, _) =>
+            {
+                if (closingLauncher == win) closingLauncher = null;
+                if (State == AppState.Launcher) ExitLauncher(backToTidy: true);
+            };
             launcher = win;
             State = AppState.Launcher;
             win.Show();
@@ -85,7 +98,11 @@ namespace DeskHush
             var win = launcher;
             launcher = null;
             State = backToTidy ? AppState.Tidy : AppState.Normal;   // 先置位再 Close，避免 Closed 回调递归
-            if (win != null) win.CloseWithTransition();   // 播退场动画后真关（过渡效果切片）
+            if (win != null)
+            {
+                closingLauncher = win;   // 交棒：EnterLauncher 见到还在退场会先补关
+                win.CloseWithTransition();   // 播退场动画后真关（过渡效果切片）
+            }
             if (!backToTidy) overlay.HideTidy();
         }
 

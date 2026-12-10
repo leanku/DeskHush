@@ -28,6 +28,8 @@
   <ItemGroup>
     <!-- 托盘图标内嵌资源（单文件发布可读，不落盘） -->
     <EmbeddedResource Include="assets\logo.ico" />
+    <!-- 动作片段数据（§8.11）：内置闪身步视频动作（用户自有提取产物，ASCII 名） -->
+    <EmbeddedResource Include="motions\flash-step-motion.json" />
   </ItemGroup>
 
 </Project>

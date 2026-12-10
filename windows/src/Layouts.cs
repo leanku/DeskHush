@@ -66,8 +66,10 @@ namespace DeskHush
             transScale = new ScaleTransform(1, 1);
             transMove = new TranslateTransform();
             motionScale = new ScaleTransform(1, 1);
+            motionRotate = new RotateTransform(0);
             motionMove = new TranslateTransform();
-            RenderTransform = new TransformGroup { Children = { layoutScale, transScale, transMove, motionScale, motionMove } };
+            // 顺序即复合顺序：缩放/旋转绕格子中心（RenderTransformOrigin 0.5,0.5），最后平移
+            RenderTransform = new TransformGroup { Children = { layoutScale, transScale, transMove, motionScale, motionRotate, motionMove } };
 
             var img = new Image
             {
@@ -125,8 +127,9 @@ namespace DeskHush
 
         readonly ScaleTransform layoutScale, transScale;
         readonly TranslateTransform transMove;
-        readonly ScaleTransform motionScale;      // 桌面动效：呼吸缩放（DesktopMotionEngine 逐帧驱动）
-        readonly TranslateTransform motionMove;   // 桌面动效：呼吸/扰动位移（同上，与布局/过渡互不干扰）
+        readonly ScaleTransform motionScale;      // 桌面呈现：编舞缩放（DanceStage 逐帧驱动）
+        readonly RotateTransform motionRotate;    // 桌面呈现：编舞旋转
+        readonly TranslateTransform motionMove;   // 桌面呈现：编舞位移
         double lastOpacity = 1;
 
         /// <summary>过渡效果专用透明度（0~1），与布局透明度相乘合成——Apply 每帧写 Opacity，
@@ -140,9 +143,11 @@ namespace DeskHush
         public ScaleTransform TransitionScale => transScale;
         /// <summary>过渡效果专用平移变换（Transitions 直接 BeginAnimation 其 X/Y）。</summary>
         public TranslateTransform TransitionMove => transMove;
-        /// <summary>桌面动效专用缩放（DesktopMotionEngine 逐帧写，复位写回 1）。</summary>
+        /// <summary>桌面呈现专用缩放（DanceStage 逐帧写，复位写回 1）。</summary>
         public ScaleTransform MotionScale => motionScale;
-        /// <summary>桌面动效专用平移（呼吸 + 扰动合成，复位写回 0）。</summary>
+        /// <summary>桌面呈现专用旋转（DanceStage 逐帧写，复位写回 0）。</summary>
+        public RotateTransform MotionRotate => motionRotate;
+        /// <summary>桌面呈现专用平移（编舞位移，复位写回 0）。</summary>
         public TranslateTransform MotionMove => motionMove;
 
         void UpdateOpacity() => Opacity = lastOpacity * TransitionOpacity;
@@ -160,6 +165,56 @@ namespace DeskHush
             Background = selected ? SelectedBg : Brushes.Transparent;
             BorderBrush = selected ? SelectedBorder : null;
             BorderThickness = selected ? new Thickness(1) : new Thickness(0);
+        }
+
+        // ---- 双击启动飞出（§8.8：图标飞向屏幕中心淡出后复位，再真正启动） ----
+
+        /// <summary>
+        /// 格子飞向宿主中心（平移 + 缩 0.3 + 淡出，0.35s easeIn）后执行 activate。
+        /// 用过渡变换段（transScale/transMove/TransitionOpacity），与布局/编舞段互不冲突；
+        /// 格子不匹配或系统减少动效 → 直接启动（对齐 Mac guard 退化）。
+        /// </summary>
+        public static void FlyOut(LayoutCell? cell, FrameworkElement host, Action activate)
+        {
+            if (cell == null || !SystemParameters.ClientAreaAnimation) { activate(); return; }
+            try
+            {
+                var center = cell.TransformToVisual(host)
+                    .Transform(new Point(cell.ActualWidth / 2, cell.ActualHeight / 2));
+                var target = new Point(host.ActualWidth / 2, host.ActualHeight / 2);
+                var ease = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseIn };
+                var dur = new System.Windows.Duration(TimeSpan.FromSeconds(0.35));
+
+                cell.TransitionMove.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty,
+                    new System.Windows.Media.Animation.DoubleAnimation(target.X - center.X, dur) { EasingFunction = ease });
+                cell.TransitionMove.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty,
+                    new System.Windows.Media.Animation.DoubleAnimation(target.Y - center.Y, dur) { EasingFunction = ease });
+                cell.TransitionScale.BeginAnimation(System.Windows.Media.ScaleTransform.ScaleXProperty,
+                    new System.Windows.Media.Animation.DoubleAnimation(0.3, dur) { EasingFunction = ease });
+                cell.TransitionScale.BeginAnimation(System.Windows.Media.ScaleTransform.ScaleYProperty,
+                    new System.Windows.Media.Animation.DoubleAnimation(0.3, dur) { EasingFunction = ease });
+                cell.TransitionOpacity = 1;
+                cell.BeginAnimation(LayoutCell.TransitionOpacityProperty,
+                    new System.Windows.Media.Animation.DoubleAnimation(0, dur) { EasingFunction = ease });
+
+                var done = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(360) };
+                done.Tick += (_, _) =>
+                {
+                    done.Stop();
+                    // 动画完成复位：BeginAnimation(null) 回落本地显式值，显式写回默认（防半透明残留）
+                    cell.TransitionMove.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty, null);
+                    cell.TransitionMove.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty, null);
+                    cell.TransitionMove.X = 0; cell.TransitionMove.Y = 0;
+                    cell.TransitionScale.BeginAnimation(System.Windows.Media.ScaleTransform.ScaleXProperty, null);
+                    cell.TransitionScale.BeginAnimation(System.Windows.Media.ScaleTransform.ScaleYProperty, null);
+                    cell.TransitionScale.ScaleX = cell.TransitionScale.ScaleY = 1;
+                    cell.BeginAnimation(LayoutCell.TransitionOpacityProperty, null);
+                    cell.TransitionOpacity = 1;
+                    activate();
+                };
+                done.Start();
+            }
+            catch { activate(); }
         }
     }
 
@@ -241,6 +296,10 @@ namespace DeskHush
                 var c = new LayoutCell(e, OnCellClick);
                 c.DesktopMode = DesktopContext;
                 c.DesktopShowLabels = DesktopShowLabels;
+                // §8.26R 真机 bug：网格布局不对每格逐帧 Apply（只有 Select 时），Label 默认可见
+                // → 名称开关（desktopShelfLabels/showAppNames）从未生效，名称一直显示。
+                // 创建时即按开关 gate 一次（其余视觉由 Select/逐帧 Apply 驱动）
+                c.Apply(1, 1, true, false);
                 c.DoubleClicked += cc => { if (DesktopContext) FireActivate(cc.Entry); };   // 桌面语境双击打开
                 Cells.Add(c);
                 Children.Add(c);
@@ -440,16 +499,24 @@ namespace DeskHush
                 var canvas = (Canvas)pagesHost.Children[i / capacity];
                 int idx = i % capacity;
                 int col = idx % g.cols, row = idx / g.cols;
-                var c = new LayoutCell(shown[i], _ =>
+                // 闭包必须捕获本轮局部变量：for 的循环变量 i 是单一变量，
+                // lambda 若直接引用 i，点击时读到的是循环结束值（= shown.Count）→ 越界崩溃（2026-12-10 真机）
+                var entry = shown[i];
+                int index0 = i;
+                var c = new LayoutCell(entry, _ =>
                 {
-                    Select(i);
-                    if (!DesktopContext) ActivateRequested?.Invoke(shown[i]);   // 桌面语境：单击只选中，双击打开
+                    Select(index0);
+                    if (!DesktopContext) ActivateRequested?.Invoke(entry);   // 桌面语境：单击只选中，双击打开
                 });
                 c.DesktopMode = DesktopContext;
                 c.DesktopShowLabels = DesktopShowLabels;
-                c.DoubleClicked += _ => { if (DesktopContext) ActivateRequested?.Invoke(shown[i]); };
+                // §8.26R 真机 bug：网格布局不对每格逐帧 Apply（只有 Select 时），Label 默认可见
+                // → 名称开关（desktopShelfLabels/showAppNames）从未生效，名称一直显示。
+                // 创建时即按开关 gate 一次（其余视觉由 Select/逐帧 Apply 驱动）
+                c.Apply(1, 1, true, false);
+                c.DoubleClicked += _ => { if (DesktopContext) ActivateRequested?.Invoke(entry); };
                 c.ClickOnUp = true;   // 配合拖拽翻页：按下即启动会误触发，松手且位移小才算点击
-                c.MouseEnter += (_, _) => Select(i, quiet: true);
+                c.MouseEnter += (_, _) => Select(index0, quiet: true);
                 Canvas.SetLeft(c, g.startX + col * (LayoutCell.CellWidth + g.gapX));
                 Canvas.SetTop(c, g.startY + row * (LayoutCell.CellHeight + g.gapY));
                 canvas.Children.Add(c);

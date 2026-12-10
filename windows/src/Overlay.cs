@@ -204,6 +204,9 @@ namespace DeskHush
             HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
             // 右键转发给桌面图标层：系统原生桌面菜单照常弹出（左键仍无动作，M6.5 语义）
             MouseRightButtonUp += (_, _) => ForwardDesktopContextMenu();
+            // 左键点击（含格子上的 tunneling 首触）：关闭 Explorer 弹出的原生桌面菜单——
+            // 遮罩 NOACTIVATE + 点击无动作，系统不会替我们收菜单，必须主动派发 Esc（2026-12-10 真机 bug）
+            PreviewMouseLeftButtonDown += (_, _) => DismissNativeMenu();
             ToBottom();
             Show();
             ToBottom();
@@ -216,7 +219,7 @@ namespace DeskHush
             if (Shelf != null)
             {
                 // 动效：遮挡判定（启动台探针全局 + 前台全屏他进程窗口覆盖本屏）随 1s 轮询重判
-                Shelf.MotionExtraOcclusion = ComputeOccluded;
+                Shelf.OcclusionProbe = ComputeOccluded;
                 // 上屏启动 / 下屏停止动效驱动（功耗状态机的窗口可见性维度）
                 IsVisibleChanged += (_, e) =>
                 {
@@ -225,6 +228,7 @@ namespace DeskHush
             }
             Closed += (_, _) =>
             {
+                StopMenuWatch();
                 AppIndex.Changed -= OnShelfRefresh;
                 Settings.Changed -= OnShelfRefresh;
                 DesktopStore.Changed -= OnShelfRefresh;
@@ -260,7 +264,9 @@ namespace DeskHush
         }
 
         /// <summary>把遮罩上的右键转成桌面列表的 WM_CONTEXTMENU（屏幕坐标）。
-        /// 必须 PostMessage：SendMessage 会阻塞本线程直到菜单关闭——期间窗体无响应，菜单永远点不掉。</summary>
+        /// 必须 PostMessage：SendMessage 会阻塞本线程直到菜单关闭——期间窗体无响应，菜单永远点不掉。
+        /// 发送前先把桌面宿主设为前台：菜单必须以「正主」（前台线程）身份弹出，否则是残废形态——
+        /// 能点菜单项、但外部点击永远不会收掉它（2026-12-10 两轮真机确认）。</summary>
         void ForwardDesktopContextMenu()
         {
             try
@@ -268,10 +274,87 @@ namespace DeskHush
                 IntPtr listview = FindDesktopListView();
                 if (listview == IntPtr.Zero) return;
                 if (!Native.GetCursorPos(out Native.POINT pt)) return;
+                Native.SetForegroundWindow(Native.GetAncestor(listview, Native.GA_ROOT));
                 Native.PostMessage(listview, Native.WM_CONTEXTMENU, listview,
                     (IntPtr)((pt.Y << 16) | (pt.X & 0xFFFF)));
+                WatchNativeMenu();   // 兜底观察外部点击（正主化后原生收起应生效）
             }
             catch { /* 转发失败不致命 */ }
+        }
+
+        /// <summary>关闭 Explorer 打开的原生弹出菜单（类名 #32768）：
+        /// 注入**真实键盘 ESC**（SendInput 进入系统输入流，菜单模式激活时键盘捕获方就是菜单循环，
+        /// 必然收到——PostMessage 的 ESC 只进窗口队列，菜单循环不读，已被真机证伪）；
+        /// WM_CANCELMODE 给菜单弹层与桌面列表宿主作双保险。无菜单打开时无副作用。</summary>
+        void DismissNativeMenu()
+        {
+            try
+            {
+                IntPtr menu = Native.FindWindow("#32768", null);
+                if (menu == IntPtr.Zero || !Native.IsWindowVisible(menu)) return;
+                Native.PostMessage(menu, Native.WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+                IntPtr lv = FindDesktopListView();
+                if (lv != IntPtr.Zero) Native.PostMessage(lv, Native.WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+                var esc = new[]
+                {
+                    new Native.INPUT { type = Native.INPUT_KEYBOARD, u = new Native.KeyboardInput { wVk = (ushort)Native.VK_ESCAPE } },
+                    new Native.INPUT { type = Native.INPUT_KEYBOARD, u = new Native.KeyboardInput { wVk = (ushort)Native.VK_ESCAPE, dwFlags = Native.KEYEVENTF_KEYUP } },
+                };
+                Native.SendInput((uint)esc.Length, esc, Marshal.SizeOf<Native.INPUT>());
+            }
+            catch { /* 收起失败不致命 */ }
+        }
+
+        // ---- 菜单弹出期间的低级鼠标观察 ----
+        // 关键事实（2026-12-10 真机确认）：菜单弹层持有系统级鼠标捕获——点菜单项有效、
+        // 点外面（遮罩）的点击被捕获吃掉，遮罩的 WPF 鼠标事件根本不触发；且直接投递 Esc 会被
+        // 菜单循环忽略。因此必须在鼠标事件到达菜单**之前**拦截：WH_MOUSE_LL 钩子在系统路由前
+        // 看到一切点击，发现「菜单可见且点击落在菜单外」→ WM_CANCELMODE 收掉。
+        IntPtr menuHook;
+        Native.HookProc? menuHookProc;
+
+        /// <summary>转发右键后开始观察（重复调用无害）；菜单消失（被点掉/自行关闭）即自动摘钩。</summary>
+        void WatchNativeMenu()
+        {
+            if (menuHook != IntPtr.Zero) return;
+            menuHookProc = MenuWatchProc;
+            menuHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, menuHookProc, IntPtr.Zero, 0);
+        }
+
+        void StopMenuWatch()
+        {
+            if (menuHook == IntPtr.Zero) return;
+            Native.UnhookWindowsHookEx(menuHook);
+            menuHook = IntPtr.Zero;
+            menuHookProc = null;
+        }
+
+        IntPtr MenuWatchProc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0)
+            {
+                try
+                {
+                    IntPtr menu = Native.FindWindow("#32768", null);
+                    if (menu == IntPtr.Zero || !Native.IsWindowVisible(menu))
+                    {
+                        StopMenuWatch();   // 菜单已不在（正常点击菜单项关闭/自行关闭）
+                    }
+                    else
+                    {
+                        int msg = (int)wParam;
+                        if (msg == Native.WM_LBUTTONDOWN || msg == Native.WM_RBUTTONDOWN)
+                        {
+                            var ms = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
+                            bool inside = Native.GetWindowRect(menu, out var r)
+                                && ms.pt.X >= r.Left && ms.pt.X <= r.Right && ms.pt.Y >= r.Top && ms.pt.Y <= r.Bottom;
+                            if (!inside) DismissNativeMenu();
+                        }
+                    }
+                }
+                catch { /* 观察失败不致命 */ }
+            }
+            return Native.CallNextHookEx(menuHook, code, wParam, lParam);
         }
 
         void ToBottom()

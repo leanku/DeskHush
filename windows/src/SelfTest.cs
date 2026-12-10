@@ -318,31 +318,106 @@ namespace DeskHush
             probe = Settings.Current; probe.IconSize = "medium"; Settings.Save(probe); Settings.ClearCacheForTest();
             Check("图标档位·中", Settings.Current.LauncherIconSize == 112);
 
-            // 桌面动效：强度档映射单调 + 设置键默认/往返 + 状态机全路径（Mac Motion.swift 同构）
-            var (la, _, _, lf) = DesktopMotionEngine.IntensityParams("light");
-            var (ma, _, _, mf) = DesktopMotionEngine.IntensityParams("medium");
-            var (sa, _, _, sf) = DesktopMotionEngine.IntensityParams("strong");
-            Check("动效强度·单调", la < ma && ma < sa && lf < mf && mf < sf);
-            Check("动效强度·未知回落中档", DesktopMotionEngine.IntensityParams("bogus") == DesktopMotionEngine.IntensityParams("medium"));
-            Check("动效键·默认关/中档", Settings.Current.DesktopMotionEnabled == false
-                && Settings.Current.DesktopMotionIntensity == "medium");
-            probe = Settings.Current; probe.DesktopMotionIntensity = "strong"; Settings.Save(probe); Settings.ClearCacheForTest();
-            Check("动效键·往返", Settings.Current.DesktopMotionIntensity == "strong");
-            probe = Settings.Current; probe.DesktopMotionIntensity = "medium"; Settings.Save(probe); Settings.ClearCacheForTest();
+            // 桌面呈现（§8.10 编舞）：节拍时钟 + 动作注册表 + 设置键默认/往返
+            // 渲染层级信息项（恒过）：Tier<2 = 软件渲染，DanceStage 会自动降半帧率
+            Check("渲染层级·信息项", true, "Tier=" + (System.Windows.Media.RenderCapability.Tier >> 16));
+            var bc = new BeatClock();
+            var t0 = bc.Advance(0.5);
+            Check("节拍时钟·120BPM 半秒一拍", Math.Abs(t0.Beat - 1.0) < 1e-9 && t0.Pulse > 0.9);
+            var t1 = bc.Advance(0.5);
+            Check("节拍时钟·连续推进+脉冲衰减", Math.Abs(t1.Beat - 2.0) < 1e-9 && t1.Pulse > 0.9);
+            Check("舞动作·解析未知/已删动作回落列队", DanceModes.Resolve(null).Key == "line"
+                && DanceModes.Resolve("bogus").Key == "line" && DanceModes.Resolve("groove").Key == "line");
+            Check("舞动作·注册表四动作 line/wave/popping/flash", DanceModes.All.Any(m => m.Key == "line")
+                && DanceModes.All.Any(m => m.Key == "wave") && DanceModes.All.Any(m => m.Key == "popping")
+                && DanceModes.All.Any(m => m.Key == "flash"));
+            DanceModes.Stage = (800, 600);
+            var linePoses = DanceModes.Resolve("line").Step(0, t0, null);
+            var line1 = DanceModes.Resolve("line").Step(1, t0, null);
+            var lineN = DanceModes.Resolve("line").Step(100, t0, null);
+            Check("舞动作·列队边界 0/1/100 不崩", linePoses.Length == 0 && line1.Length == 1 && lineN.Length == 100);
+            var waveNoHome = DanceModes.Resolve("wave").Step(3, t0, null);
+            Check("舞动作·人浪无 home 回落网格不崩", waveNoHome.Length == 3);
+            var waveHomes = DanceModes.Resolve("wave").Step(3, t0, new[] { new PointD(10, 20), new PointD(30, 40), new PointD(50, 60) });
+            Check("舞动作·人浪 home 生效", Math.Abs(waveHomes[1].Pos.X - 30) < 1e-9 && waveHomes[1].Alpha == 1);
+            var popHomes = DanceModes.Resolve("popping").Step(4, t1, new[] { new PointD(0, 0), new PointD(10, 0), new PointD(20, 0), new PointD(30, 0) });
+            bool popBounded = popHomes.Length == 4 && popHomes[0].Alpha == 1;
+            foreach (var p in popHomes)
+                if (p.Scale < 0.8 || p.Scale > 1.3 || Math.Abs(p.RotDeg) > 15) popBounded = false;
+            Check("舞动作·机械舞 home 生效+幅度有界", popBounded);
+            // 闪身步（§8.13 固定内置视频片段）：不足 10 格观众席 + 片段拼形有界 + 帧间形变
+            var flashIcons = DanceModes.Resolve("flash").Step(3, t0, new[] { new PointD(5, 5), new PointD(15, 5), new PointD(25, 5) });
+            Check("舞动作·闪身步不足10格回落观众席", flashIcons.Length == 3
+                && Math.Abs(flashIcons[0].Pos.X - 5) < 1e-9 && flashIcons[0].Scale >= 1);
 
-            var engine = new DesktopMotionEngine(null, () => Array.Empty<FrameworkElement>(),
-                mouse: () => null, occluded: () => false) { EnabledOverride = true };
-            engine.Step(true, 0);
-            Check("动效状态机·激活", engine.CurrentState == DesktopMotionEngine.MotionState.Active);
-            engine.Step(false, 11);
-            Check("动效状态机·空闲降频", engine.CurrentState == DesktopMotionEngine.MotionState.Idle);
-            engine.Step(false, 60);
-            Check("动效状态机·暂停", engine.CurrentState == DesktopMotionEngine.MotionState.Suspended);
-            engine.Step(true, 0);
-            Check("动效状态机·恢复", engine.CurrentState == DesktopMotionEngine.MotionState.Active);
-            engine.EnabledOverride = false; engine.Step(true, 0);
-            Check("动效状态机·总开关关暂停", engine.CurrentState == DesktopMotionEngine.MotionState.Suspended);
-            engine.Stop();
+            // 动作片段（§8.11 视频复刻）：内置闪身步加载 + 片段拼形回放
+            var clip = MotionLibrary.Builtin;
+            Check("动作片段·内置闪身步加载", clip != null && clip!.Duration > 2,
+                clip == null ? MotionClip.LastLoadError ?? "未知原因" : "");
+            // 片段诊断（§8.15）：报告里直接可核对数据健康度——左右走位（MaxRootX）
+            // 在常见分辨率下不触发 travel 压缩，缺失观感即「回落了程序化步态」而非数据问题
+            if (clip != null)
+                Line($"      · 片段诊断：{clip.FrameCount} 帧 / {clip.Duration:F1}s，" +
+                     $"MaxY={clip.MaxY:F2} MaxRootX={clip.MaxRootX:F2} MaxLocalX={clip.MaxLocalX:F2}");
+            var clipFig = DanceModes.Resolve("flash").Step(30, t0, null);
+            bool clipOk = clipFig.Length == 30;
+            foreach (var p in clipFig)
+                if (p.Pos.X < -80 || p.Pos.X > 880 || p.Pos.Y < -80 || p.Pos.Y > 680
+                    || p.Scale < 0.3 || p.Scale > 1.2 || p.Alpha != 1) clipOk = false;
+            Check("动作片段·视频动作拼形 30 格全员有界", clipOk);
+            var clipT2 = DanceModes.Resolve("flash").Step(30, t1, null);
+            Check("动作片段·回放随时间形变（非定格）", clipT2.Length == 30
+                && clipT2.Zip(clipFig, (a, b) => Math.Abs(a.Pos.X - b.Pos.X) + Math.Abs(a.Pos.Y - b.Pos.Y)).Any(d => d > 1));
+            // 立体增强（§8.12）：拼形段 z 序——臂/头在最前、腿在最后；阴影锚点有效
+            int zMin = clipFig.Min(p => p.Z), zMax = clipFig.Max(p => p.Z);
+            Check("立体增强·拼形 z 序分层（臂前腿后）", zMax > zMin && zMax >= 900 && zMin <= 300);
+            var g = DanceModes.Ground;
+            Check("立体增强·接触阴影锚点有效", g.W > 0 && g.Y > 0 && g.Lift >= 0 && g.Lift <= 1);
+            var rows = DesktopIconReader.OrderByRows(new()
+            {
+                ("b", 200, 8), ("a", 20, 8), ("c", 20, 110), ("d", 200, 116),
+            });
+            Check("桌面真实顺序·行优先 y聚簇 x升序", rows.Count == 4 && rows[0] == "a" && rows[1] == "b" && rows[2] == "c" && rows[3] == "d");
+            Check("呈现键·默认 layout/line", Settings.Current.DesktopPresentation == "layout"
+                && Settings.Current.DesktopDanceMode == "line");
+            probe = Settings.Current; probe.DesktopPresentation = "dance"; probe.DesktopDanceMode = "wave"; Settings.Save(probe); Settings.ClearCacheForTest();
+            Check("呈现键·往返", Settings.Current.DesktopPresentation == "dance" && Settings.Current.DesktopDanceMode == "wave");
+            probe = Settings.Current; probe.DesktopPresentation = "layout"; probe.DesktopDanceMode = "line"; Settings.Save(probe); Settings.ClearCacheForTest();
+            Check("跳舞控制键·默认 关/1.0/1.0", !Settings.Current.DesktopDancePaused
+                && Math.Abs(Settings.Current.DesktopDanceAmplitude - 1.0) < 1e-9
+                && Math.Abs(Settings.Current.DesktopDanceSpeed - 1.0) < 1e-9
+                && Math.Abs(Settings.Current.DesktopDanceIconSize - 1.0) < 1e-9
+                && Settings.Current.DesktopDanceIconCount == 0);
+            probe = Settings.Current; probe.DesktopDancePaused = true; probe.DesktopDanceAmplitude = 1.6; probe.DesktopDanceSpeed = 0.8;
+            probe.DesktopDanceIconSize = 1.3; probe.DesktopDanceIconCount = 20;
+            Settings.Save(probe); Settings.ClearCacheForTest();
+            // 暂停是会话级瞬时状态（2026-12-10 修）：不持久化——重载后必须回 false，幅度/速度照常往返
+            Check("跳舞控制键·往返（暂停不持久化）", !Settings.Current.DesktopDancePaused
+                && Math.Abs(Settings.Current.DesktopDanceAmplitude - 1.6) < 1e-9
+                && Math.Abs(Settings.Current.DesktopDanceSpeed - 0.8) < 1e-9
+                && Math.Abs(Settings.Current.DesktopDanceIconSize - 1.3) < 1e-9
+                && Settings.Current.DesktopDanceIconCount == 20);
+            probe = Settings.Current; probe.DesktopDancePaused = false; probe.DesktopDanceAmplitude = 1.0; probe.DesktopDanceSpeed = 1.0;
+            probe.DesktopDanceIconSize = 1.0; probe.DesktopDanceIconCount = 0;
+            Settings.Save(probe); Settings.ClearCacheForTest();
+
+            // 本地化骨架（v1.0 P0）：双字典 key 一致（防漏译）+ 语言解析 + 设置键往返
+            Check("本地化·双字典一致", Strings.KeysConsistent());
+            Strings.LanguageOverride = "en";
+            bool enOk = Strings.T("Tray.Quit") == "Quit" && Strings.T("Guide.Ok") == "Got it";
+            Strings.LanguageOverride = "zh";
+            bool zhOk = Strings.T("Tray.Quit") == "退出" && Strings.T("Guide.Ok") == "知道了";
+            Strings.LanguageOverride = null;
+            Check("本地化·en/zh 解析", enOk && zhOk);
+            Check("本地化·缺键回落 key", Strings.T("__nope__") == "__nope__");
+            Check("语言键·默认 auto", Settings.Current.Language == "auto");
+            probe = Settings.Current; probe.Language = "en"; Settings.Save(probe); Settings.ClearCacheForTest();
+            Check("语言键·往返", Settings.Current.Language == "en");
+            probe = Settings.Current; probe.Language = "auto"; Settings.Save(probe); Settings.ClearCacheForTest();
+
+            // 索引中状态 + 日志目录（v1.0 P0）
+            Check("索引·IsBuilding 默认 false", AppIndex.IsBuilding == false);
+            Check("日志目录·路径", CrashLog.LogDir.EndsWith("DeskHush", StringComparison.Ordinal));
 
             // 桌面钉选层存储：JSON 往返 / cleanup 剔除失效 / Applied 排序（独立临时目录，不碰真实文件）
             try
@@ -357,8 +432,11 @@ namespace DeskHush
                 DesktopStore.Cleanup(new[] { "k2", "k3" });
                 Check("钉选清单·cleanup", DesktopStore.VisibleKeys.Count == 1
                     && DesktopStore.ContainsVisible("k2"));
-                var applied = DesktopStore.Applied(new List<string> { "k3", "k2", "k9" });
+                // Applied 语义对齐 Mac applied(to:)：order 在前（失效键剔除）+ 其余按输入顺序追加
+                DesktopStore.SetOrderForTest(new[] { "k9", "k2" });   // k9 不在输入里 = 已失效
+                var applied = DesktopStore.Applied(new List<string> { "k3", "k2" });
                 Check("桌面层排序·Applied", applied.Count == 2 && applied[0] == "k2" && applied[1] == "k3");
+                DesktopStore.SetOrderForTest(Array.Empty<string>());
             }
             catch (Exception ex)
             {
