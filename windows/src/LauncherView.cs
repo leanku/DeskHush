@@ -19,6 +19,7 @@ namespace DeskHush
         readonly int pxW, pxH;
         readonly TextBox search = new();
         TextBlock searchPlaceholder = null!;   // 搜索占位符（文本为空时显示）
+        FrameworkElement organizing = null!;   // 索引中骨架屏占位（Entries 空且 IsBuilding，§8.27 方案 A）
         readonly ContentControl host = new();
         ILauncherLayout? layout;
         readonly List<IndexEntry> shown = new();
@@ -66,7 +67,7 @@ namespace DeskHush
 
             searchPlaceholder = new TextBlock
             {
-                Text = "搜索",
+                Text = Strings.T("Launcher.Search"),
                 FontSize = 13,
                 Foreground = new SolidColorBrush(Color.FromArgb(140, 255, 255, 255)),
                 TextAlignment = TextAlignment.Center,
@@ -89,10 +90,16 @@ namespace DeskHush
             ((Grid)searchPill.Child).Children.Add(search);
             ((Grid)searchPill.Child).Children.Add(searchPlaceholder);
 
+            var fill = new Grid();
+            fill.Children.Add(host);
+            // 骨架屏占位（§8.27 方案 A）：Entries 空且后台重建中 → 2×4 淡灰圆角方块呼吸，
+            // 预告「内容即将铺满这里」、加载完零跳变；索引 Changed 后自动消失
+            organizing = BuildSkeleton();
+            fill.Children.Add(organizing);
             var root = new DockPanel { LastChildFill = true };
             DockPanel.SetDock(searchPill, Dock.Top);
             root.Children.Add(searchPill);
-            root.Children.Add(host);
+            root.Children.Add(fill);
             Content = root;
 
             search.TextChanged += (_, _) =>
@@ -164,23 +171,92 @@ namespace DeskHush
             if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(new Action(OnSettingsChanged)); return; }
             ApplyBackground();   // 压暗/模糊滑杆实时反馈
             EnsureLayout();      // 排列模式变化重建布局实例
+            searchPlaceholder.Text = Strings.T("Launcher.Search");   // 语言切换即时生效
             Rebuild();
+            UpdateOrganizing();
         }
 
         void OnIndexChanged()
         {
             if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(new Action(OnIndexChanged)); return; }
             Rebuild();
+            UpdateOrganizing();
         }
 
-        /// <summary>索引为空时后台重建（首启冷路径），完成前网格先空、搜索框占位提示。</summary>
+        /// <summary>索引未就绪 → 占位层可见（Entries 空且后台重建中；两者其一不满足即隐藏）。</summary>
+        void UpdateOrganizing() =>
+            organizing.Visibility = AppIndex.Entries.Count == 0 && AppIndex.IsBuilding
+                ? Visibility.Visible : Visibility.Collapsed;
+
+        /// <summary>骨架屏（§8.27 方案 A）：2×4 图标格（圆角方块 + 名称条），透明度呼吸 1.2s、
+        /// 每格错峰 0.15s、AutoReverse 循环。半透明白在压暗/模糊壁纸上呈淡灰。</summary>
+        FrameworkElement BuildSkeleton()
+        {
+            var grid = new System.Windows.Controls.Primitives.UniformGrid { Rows = 2, Columns = 4 };
+            var storyboard = new System.Windows.Media.Animation.Storyboard();
+            for (int i = 0; i < 8; i++)
+            {
+                var cell = new StackPanel
+                {
+                    Width = 96,
+                    Margin = new Thickness(10, 10, 10, 10),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    IsHitTestVisible = false,
+                    Opacity = 0,
+                };
+                cell.Children.Add(new Border
+                {
+                    Width = 64,
+                    Height = 64,
+                    CornerRadius = new CornerRadius(16),
+                    Background = new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                });
+                cell.Children.Add(new Border
+                {
+                    Width = 48,
+                    Height = 8,
+                    CornerRadius = new CornerRadius(4),
+                    Background = new SolidColorBrush(Color.FromArgb(80, 255, 255, 255)),
+                    Margin = new Thickness(0, 10, 0, 0),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                });
+                var anim = new System.Windows.Media.Animation.DoubleAnimation
+                {
+                    From = 0.35,
+                    To = 0.75,
+                    Duration = new Duration(TimeSpan.FromSeconds(1.2)),
+                    AutoReverse = true,
+                    RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever,
+                    BeginTime = TimeSpan.FromSeconds(i * 0.15),
+                    EasingFunction = new System.Windows.Media.Animation.SineEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseInOut },
+                };
+                storyboard.Children.Add(anim);
+                System.Windows.Media.Animation.Storyboard.SetTarget(anim, cell);
+                System.Windows.Media.Animation.Storyboard.SetTargetProperty(anim, new PropertyPath("Opacity"));
+                grid.Children.Add(cell);
+            }
+            var host = new Grid
+            {
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+            };
+            host.Children.Add(grid);
+            storyboard.Begin(host, true);
+            return host;
+        }
+
+        /// <summary>索引为空或 schema 过期时后台重建（首启冷路径 / 缓存语义升级），完成前网格先空、搜索框占位提示。</summary>
         void EnsureIndex()
         {
-            if (AppIndex.Entries.Count > 0) { Rebuild(); return; }
+            if (AppIndex.Entries.Count > 0 && Settings.Current.IndexSchema == AppIndex.SchemaVersion) { Rebuild(); return; }
             search.Text = "";
+            organizing.Visibility = Visibility.Visible;   // 冷路径：重建开始前后台即忙，先显示占位
             System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
-                try { AppIndex.Rebuild(); } catch { }
+                try { AppIndex.Rebuild(); }
+                catch { Dispatcher.BeginInvoke(new Action(() => UpdateOrganizing())); }
                 // 完成后经 AppIndex.Changed 自动刷新（OnIndexChanged 已切 UI 线程）
             });
         }
