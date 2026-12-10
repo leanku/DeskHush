@@ -50,12 +50,15 @@ namespace DeskHush
         static List<IndexEntry>? current;
         public static List<IndexEntry> Entries => current ??= LoadIndex();
 
-        /// <summary>索引 schema 版本：v2 = hasShortcut 统一语义（UWP=AUMID 命中 / 经典=.lnk 路径命中 / 虚拟项恒无）。
-        /// 旧索引（v1）全部条目缺省 true，无法区分「未标记」与「有快捷方式」——勾选开关时需强制重扫（措施 C）。</summary>
-        public const int SchemaVersion = 2;
+    /// <summary>索引 schema 版本：v3 = hasShortcut 收窄为「有桌面快捷方式」（v2 含开始菜单，
+    /// 用户心智是桌面镜像，真机反馈定案）；v1 全部条目缺省 true 无法区分——schema 不符时启动/勾选均强制重扫。</summary>
+    public const int SchemaVersion = 3;
 
         /// <summary>索引重建完成（可能来自后台线程，订阅方需自行切 UI 线程）。</summary>
         public static event Action? Changed;
+
+        /// <summary>索引正在构建（启动台据此显示「正在整理应用…」占位，v1.0 P0）。</summary>
+        public static bool IsBuilding { get; private set; }
 
         /// <summary>最近一次 Rebuild 的图标统计（自检/诊断用）。</summary>
         public static (int Cached, int Extracted, int Failed) LastIconStats { get; private set; }
@@ -88,6 +91,7 @@ namespace DeskHush
         /// </summary>
         public static (List<IndexEntry> entries, List<string> diag) Rebuild(Action<string>? log = null)
         {
+            IsBuilding = true;
             var diag = new List<string>();
             void L(string s) { log?.Invoke(s); diag.Add(s); }
             var entries = new List<IndexEntry>();
@@ -165,18 +169,18 @@ namespace DeskHush
                     L($".lnk 兜底补 {entries.Count - before}");
                 }
 
-                // 2.5) 快捷方式收集（「隐藏无快捷方式的应用」依据，M6.6 B 升级）：
-                // 开始菜单（用户+公共）+ 桌面的全部 .lnk → 解析目标分两路收进集合：
+                // 2.5) 快捷方式收集（「隐藏无快捷方式的应用」依据，2026-12-10 语义定案）：
+                // 只扫**桌面**的 .lnk → 解析目标分两路收进集合：
                 //   AUMID（UWP 目标）/ 路径集合（.lnk 自身路径 + 经典目标文件路径）。
+                // 语义 = 「有桌面快捷方式」：开始菜单-only 的应用（用户从未在桌面放过）勾选后隐藏——
+                // 与 DesktopDance 的「启动台 = 桌面内容镜像」心智一致（真机三轮反馈定案）。
                 // AppsFolder 经典项的 key 是 .lnk 路径或目标 exe 路径，两路都查；
-                // 系统虚拟项（::{CLSID} 开头）不收 = 勾选开关后被隐藏（开关语义升级：不再只限 UWP）。
+                // 系统虚拟项（::{CLSID} 开头）不收 = 勾选开关后被隐藏。
                 var shortcutAumids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var shortcutPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 {
                     var lnkDirs = new[]
                     {
-                        Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
-                        Environment.GetFolderPath(Environment.SpecialFolder.Programs),
                         Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                     };
                     var lnkOpts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
@@ -270,6 +274,7 @@ namespace DeskHush
                 // 每个 RCW 恰好释放一次：字典里的 AppsFolder 项 + 临时项
                 foreach (var it in itemByKey.Values) Shell.Release(it);
                 foreach (var it in tempItems) Shell.Release(it);
+                IsBuilding = false;   // 异常路径也要复位（占位层不悬死）
             }
             Changed?.Invoke();
             return (entries, diag);

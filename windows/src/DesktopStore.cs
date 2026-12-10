@@ -95,5 +95,8 @@ namespace DeskHush
             data = new Data();
             try { if (File.Exists(Path_)) File.Delete(Path_); } catch { }
         }
+
+        /// <summary>自检注入：写 order 排序键（测 Applied 重排/剔除；测完置回空恢复）。</summary>
+        public static void SetOrderForTest(IEnumerable<string> keys) => data.order = keys.ToList();
     }
 }
