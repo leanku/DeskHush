@@ -87,6 +87,13 @@ namespace DeskHush
         public void Stop()
         {
             if (threadId != 0) Native.PostThreadMessage(threadId, MsgQuit, IntPtr.Zero, IntPtr.Zero);
+            // §8.28：等线程退出并清字段——否则 Start() 因 thread != null 直接 return，
+            // 改键/复原默认配置后的重注册静默失效（全局热键死亡）
+            try { thread?.Join(2000); } catch { }
+            thread = null;
+            threadId = 0;
+            regProcessed = 0;
+            registered.Reset();
         }
 
         /// <summary>全屏独占/演示模式下不呼出（防误触，PRD §8 红线）。</summary>
