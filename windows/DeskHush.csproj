@@ -20,6 +20,8 @@
     <!-- 按显示器真实像素工作（WinForms/WPF 混用统一走此属性，tech-design §10.1） -->
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
+    <!-- §8.29：单文件压缩——exe 138MB→约 65~70MB，启动多一次解压（数十毫秒级） -->
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <!-- 应用图标（exe 资源管理器/任务栏图标） -->
     <ApplicationIcon>assets\logo.ico</ApplicationIcon>
