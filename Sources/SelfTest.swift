@@ -140,46 +140,54 @@ enum SelfTest {
             }
             assert(overflowOK, "桌面超量条目（100 项）收缩后全部落在屏幕边界内")
 
-            // M5 桌面动效（tech-design §8.8）：状态机全路径 + 强度档单调 + 默认值
-            let motion = DesktopMotionEngine(layoutProvider: { nil })
-            assert(!SettingsCenter.shared.schema.desktopMotionEnabled
-                   && SettingsCenter.shared.schema.desktopMotionIntensity == .medium,
-                   "桌面动效默认关/中档")
-            motion.enabledOverride = true   // 状态机迁移测试用注入值，不触真实设置
-            motion.step(mouseMoved: false, dt: 0)
-            assert(motion.state == .active, "动效状态机：鼠标活动即 active")
-            motion.step(mouseMoved: false, dt: 11)
-            assert(motion.state == .idle, "动效状态机：鼠标空闲 10s 降频 idle")
-            motion.step(mouseMoved: false, dt: 60)
-            assert(motion.state == .suspended, "动效状态机：鼠标空闲 60s 暂停")
-            motion.step(mouseMoved: true, dt: 0)
-            assert(motion.state == .active, "动效状态机：鼠标恢复即回 active")
-            motion.enabledOverride = false
-            motion.step(mouseMoved: true, dt: 0)
-            assert(motion.state == .suspended, "动效状态机：总开关关闭即暂停")
-            motion.enabledOverride = true
-            motion.step(mouseMoved: true, dt: 0)
-            assert(motion.state == .active, "动效状态机：开关恢复即回 active")
-            let lp = MotionIntensity.light.motionParams
-            let mp = MotionIntensity.medium.motionParams
-            let sp = MotionIntensity.strong.motionParams
-            assert(mp.amp == 3 && mp.radius == 200, "强度档参数映射（中档）")
-            assert(lp.amp < mp.amp && mp.amp < sp.amp && lp.force < mp.force && mp.force < sp.force,
-                   "强度档幅度/力度单调递增")
+            // 跳舞呈现（tech-design §9.1，移植自 Windows）：片段加载 + 编舞 + 节拍定格
+            // 注意：校验「出厂默认」必须用全新 SettingsSchema()——读 SettingsCenter 是用户
+            // 实时配置，用户正在用跳舞模式时此断言恒假（2026-12-11 真机误报教训）
+            let defaults2 = SettingsSchema()
+            assert(defaults2.desktopPresentation == "layout" && defaults2.desktopDanceMode == "line",
+                   "桌面呈现默认：静态排列 + 列队")
+            let (clip, clipErr) = MotionClip.loadBuiltin()
+            assert(clip != nil && clip!.frameCount >= 8 && clip!.duration > 0.05,
+                   "内置闪身步片段加载（帧数 \(clip?.frameCount ?? 0)，时长 \(String(format: "%.1f", clip?.duration ?? 0))s）\(clipErr ?? "")")
+            if let clip {
+                let s0 = clip.sample(0)
+                let s1 = clip.sample(clip.duration / 2)
+                assert(s0.joints.count == 17 && s1.joints.count == 17, "片段采样 17 关节")
+            }
+            let clock = DanceBeatClock()
+            let t1 = clock.advance(0.5)
+            assert(abs(t1.beat - 1.0) < 1e-9 && t1.pulse == 1.0, "节拍推进：0.5s = 1 拍，过拍点燃")
+            let t2 = clock.advance(0)
+            assert(abs(t2.beat - 1.0) < 1e-9, "Advance(0) 定格（暂停恢复不推节拍）")
+            let stage = DanceStageGeometry(w: 2560, h: 1440)
+            var homes = [CGPoint]()
+            for i in 0..<30 { homes.append(CGPoint(x: 200 + (i % 8) * 170, y: 150 + (i / 8) * 170)) }
+            for key in DanceModes.knownKeys {
+                let def = DanceModes.resolve(key)
+                var ground: DanceModes.GroundAnchor? = nil
+                let poses = def.step(30, t2, def.usesHomes ? homes : nil, stage, 1.0, &ground)
+                assert(poses.count == 30, "编舞 \(key)：pose 数 = 条目数")
+            }
+            var smallGround: DanceModes.GroundAnchor? = nil
+            let flashSmall = DanceModes.resolve("flash").step(6, t2, homes, stage, 1.0, &smallGround)
+            assert(flashSmall.count == 6, "编舞 flash：图标过少走观众席回落")
+            assert(!SettingsCenter.shared.schema.desktopMotionEnabled,
+                   "M5 动效旧键保留 decode 兼容且默认关")
 
             assert(tidy.state == .normal, "启动时处于 normal 态")
 
             tidy.tidyOn()
             DispatchQueue.main.asyncAfter(deadline: .now() + Const.animSettle) {
                 assert(tidy.isTidy, "收拢开关生效")
-                assert(tidy.wallpaperWindowCount == NSScreen.screens.count, "每块屏一个壁纸覆盖窗")
+                // 多屏收敛（tech-design §9.3，2026-12-11 用户定案）：只处理主屏，副屏完全不动
+                assert(tidy.wallpaperWindowCount == 1, "壁纸覆盖窗只建主屏一个（§9.3）")
                 assert(tidy.state == .tidy, "收拢后处于 tidy 态")
                 // 壁纸就绪轮询等待：首跑（新二进制签名校验/亮度缓存为空/SCShareableContent 冷启动）叠加可拖慢主队列投递
                 let wallpaperDeadline = Date().addingTimeInterval(10.0)
-                while tidy.readyWallpaperCount < NSScreen.screens.count && Date() < wallpaperDeadline {
+                while tidy.readyWallpaperCount < 1 && Date() < wallpaperDeadline {
                     RunLoop.current.run(until: Date().addingTimeInterval(0.1))
                 }
-                assert(tidy.readyWallpaperCount >= NSScreen.screens.count, "壁纸画面全部就绪（含兜底）")
+                assert(tidy.readyWallpaperCount >= 1, "主屏壁纸画面就绪（含兜底）")
 
                 panel.toggleHush()
                 pollIndex(retries: 40) {
@@ -201,12 +209,13 @@ enum SelfTest {
                         pinyinOK = SearchEngine.pinyin(for: "系统设置").initials == "xtsz"
                     }
                     assert(pinyinOK, "拼音/首字母搜索可用")
-                    assert(panel.isVisible && panel.panelCount == NSScreen.screens.count, "启动台呼出且每屏一层")
+                    assert(panel.isVisible && panel.panelCount == 1, "启动台只上主屏一层（§9.3）")
                     assert(tidy.state == .launcher, "全局状态进入 launcher")
 
                     panel.toggleHush()
                     DispatchQueue.main.asyncAfter(deadline: .now() + Const.animSettle) {
-                        assert(!panel.isVisible && panel.panelCount == 0, "启动台收起且窗口移除")
+                        // §9.16 面板复用：窗口 orderOut 不销毁（重建 190 格 ~700ms 是呼出卡顿主因）
+                        assert(!panel.isVisible && panel.panelsAllOrderedOut, "启动台收起且窗口移除")
                         assert(tidy.state == .tidy, "收起启动台后回到 tidy 态（桌面保持收拢）")
 
                         // M4.2 集成回归：showAll → 桌面层装载全部应用与文件（真实环境 + 真实持久化设置）
@@ -224,18 +233,77 @@ enum SelfTest {
                             let sample = cells.prefix(3).map { "f=\($0.frame) hidden=\($0.isHidden) a=\($0.alphaValue)" }
                             print("  [diag] cells=\(cells.count) shelfFrame=\(shelf.frame) layoutFrame=\(grid.frame) inWindow=\(grid.window != nil) windowAlpha=\(shelf.window?.alphaValue ?? -1)")
                             sample.forEach { print("  [diag]   \($0)") }
-                            // M4.3 起桌面层与启动台同模式：Grid 翻页（visibleCells=第一页），
-                            // 几何布局（蜂窝/圆盘/星球）不翻页且 alpha 随焦点衰减——只校验装载与排布有效性
+                            // M4.3 起桌面层与启动台同模式：几何布局（星球等）背面格子被剔除/极小
+                            // 是设计行为，网格 183 项单屏溢出行也在屏外——只校验装载量与窗口归属
+                            // 跳舞/游戏呈现下按 desktopDanceIconCount 截取（§9.4/§9.6），期望数=截取后数量
+                            let s0 = SettingsCenter.shared.schema
+                            let expected = (["dance", "game"].contains(s0.desktopPresentation) && s0.desktopDanceIconCount > 0)
+                                ? min(baseCount, s0.desktopDanceIconCount) : baseCount
                             let total = grid.itemCount
-                            let visibleOK = total == baseCount && !cells.isEmpty && cells.allSatisfy {
-                                $0.frame.width > 1 && $0.window != nil
+                            let visibleOK = total == expected && !cells.isEmpty && cells.allSatisfy {
+                                $0.window != nil
                             }
-                            assert(visibleOK, "显示全部：桌面层装载 \(total)/应有 \(baseCount)，可见 \(cells.count)（跟随启动台模式）")
+                            assert(visibleOK, "显示全部：桌面层装载 \(total)/应有 \(expected)，可见 \(cells.count)（跟随启动台模式）")
                         } else {
                             assert(false, "显示全部：找不到桌面层或布局视图")
                         }
                         SettingsCenter.shared.update { $0.desktopShelfShowAll = showAllBackup }
                         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+                        // §9.1 集成回归：切跳舞呈现 → 引擎应驱动格子起舞（layer 变换偏离恒等阵）。
+                        // 静止网格 = 引擎未跑（visible 死锁/遮挡误判/暂停态），正是真机反馈的病灶形态。
+                        let presentationBackup = SettingsCenter.shared.schema.desktopPresentation
+                        // §9.13：舞蹈段需要真实条目——非 showAll 且勾选清单为空时 0 格子（moved 恒 0），
+                        // 与静态段同语义开启 showAll，结束后恢复
+                        let showAllBackup2 = SettingsCenter.shared.schema.desktopShelfShowAll
+                        SettingsCenter.shared.update { $0.desktopShelfShowAll = true }
+                        SettingsCenter.shared.update { $0.desktopPresentation = "dance" }
+                        // 遮挡判定只看前台进程：自检时终端/编辑器可能占满屏在前台，
+                        // 激活自检进程自身（前台=自己 → 不判遮挡）才能测到引擎运转路径
+                        NSApp.activate(ignoringOtherApps: true)
+                        // §9.13：手动 RunLoop 不服务主队列 async——同步冲刷重建（refresh 的 async 分支）
+                        tidy.shelfDebugViews.first?.flushPendingRebuild()
+                        RunLoop.current.run(until: Date().addingTimeInterval(3.0))   // 入场 1.5s + 起舞节拍
+                        if let shelf = tidy.shelfDebugViews.first,
+                           let layout = shelf.layoutViewForDebug as? LauncherLayout {
+                            print("  [diag] dance-refresh: \(shelf.shelfDebugRefreshState)")
+                            let cells = layout.visibleCells
+                            let moved = cells.filter {
+                                // §9.12：舞姿写 poseLayer（view layer 仿射被 AppKit 周期重置）
+                                guard let g = $0 as? GridCell else { return false }
+                                return !g.dancePoseLayer.isHidden
+                                    && !g.dancePoseLayer.affineTransform().isIdentity
+                            }.count
+                            print("  [diag] 跳舞诊断: cells=\(cells.count) moved=\(moved) paused=\(DanceSession.paused)")
+                            print("  [diag] 引擎状态: \(tidy.danceDebugState)")
+                            assert(moved > 0, "跳舞引擎驱动格子 \(moved)/\(cells.count)")
+                        } else {
+                            assert(false, "跳舞集成：找不到桌面层")
+                        }
+                        SettingsCenter.shared.update { $0.desktopPresentation = presentationBackup }
+                        SettingsCenter.shared.update { $0.desktopShelfShowAll = showAllBackup2 }
+                        tidy.shelfDebugViews.first?.flushPendingRebuild()
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+                        // §9.6 贪吃蛇：注册 + step 产出 + tick 推进（离线单测，不依赖呈现切换）
+                        assert(DanceModes.resolve("snake").key == "snake", "贪吃蛇模式未注册")
+                        do {
+                            var ground: DanceModes.GroundAnchor? = nil
+                            let st = DanceStageGeometry(w: 2560, h: 1440)
+                            var tempo = DanceTempo()
+                            let p0 = SnakeGame.step(10, tempo, st, &ground)
+                            assert(p0.count == 10, "贪吃蛇姿势数 \(p0.count)/10")
+                            assert(ground == nil, "贪吃蛇不应产出接触阴影（对齐 Windows §8.20）")
+                            let visible = p0.filter { $0.alpha > 0.5 }.count
+                            assert(visible >= 4, "蛇身+食物应可见（≥4），实际 \(visible)")
+                            // 推进 1.5 格：tick 1 次后插值进度 0.5（tick 边界 prog=0 渲染在旧格位）
+                            tempo.dBeat = SnakeGame.beatsPerCell * 1.5
+                            tempo.beat = SnakeGame.beatsPerCell * 1.5
+                            let p1 = SnakeGame.step(10, tempo, st, &ground)
+                            let d = hypot(p1[0].pos.x - p0[0].pos.x, p1[0].pos.y - p0[0].pos.y)
+                            assert(d > 10, "推进 1 格蛇头应移动（Δ=\(d)）")
+                            print("  [diag] snake: n=10 headΔ=\(String(format: "%.1f", d)) visible=\(visible)")
+                        }
 
                         tidy.toggleTidy()
                         DispatchQueue.main.asyncAfter(deadline: .now() + Const.animSettle) {

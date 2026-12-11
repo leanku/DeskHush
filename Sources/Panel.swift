@@ -9,6 +9,10 @@ final class PanelController: NSObject, NSTextFieldDelegate {
 
     static let shared = PanelController()
 
+    /// 可见性变更广播（§9.8）：DanceEngine 订阅后立即重算遮挡——
+    /// 否则引擎要等 1s 遮挡轮询才发现开合，期间桌面图标驻留网格/动画空窗。
+    static let visibilityDidChangeNotification = Notification.Name("DeskHushPanelVisibilityChanged")
+
     private(set) var isVisible = false
 
     private var panels: [NSPanel] = []
@@ -56,8 +60,10 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         static let folderPanelSize = NSSize(width: 620, height: 420)
     }
 
-    /// 覆盖窗数量（自检用）
+    /// 覆盖窗数量（自检用；§9.16 复用语义 = 常驻面板数，dismiss 后仍为 1）
     var panelCount: Int { panels.count }
+    /// §9.16 自检用：面板是否全部已收起（orderOut，复用语义下窗口不销毁）
+    var panelsAllOrderedOut: Bool { panels.allSatisfy { !$0.isVisible } }
     /// 布局条目数（自检用）
     var itemCount: Int { layoutView?.itemCount ?? 0 }
     /// 布局视图宽度（自检用：>0 才说明真的铺开了）
@@ -76,35 +82,46 @@ final class PanelController: NSObject, NSTextFieldDelegate {
     /// 呼出启动台（launcher 态）
     func hushDown() {
         guard !isVisible else { return }
+        let t0 = CommandLine.arguments.contains("--open-probe") ? CACurrentMediaTime() : 0
+        func lap(_ tag: String) {
+            if t0 > 0 { print("[open] +\(String(format: "%.1f", (CACurrentMediaTime() - t0) * 1000))ms \(tag)") }
+        }
         if !TidyController.shared.isTidy {
             // 桌面没收拢时先自动收拢，保证「桌面上只剩一个入口」的体验
             TidyController.shared.tidyOn()
         }
         isVisible = true
+        lap("visibility notified")
+        NotificationCenter.default.post(name: Self.visibilityDidChangeNotification, object: nil)   // §9.8 即时遮挡重算
+        lap("occlusion recalc")
 
-        let primary = Self.screenContainingMouse()
-        let launcherEverywhere = SettingsCenter.shared.schema.multiScreenMode == .launcher
-        for screen in NSScreen.screens {
-            let panel = Self.makePanel(for: screen)
-            // 副屏行为（PRD §7.5）：纯遮罩（默认）或同步启动台
-            if screen == primary || launcherEverywhere {
-                panel.contentView?.addSubview(makeLauncherLayer(for: screen))
-            }
+        // 多屏收敛（tech-design §9.3，2026-12-11 用户定案）：启动台只上主屏，副屏完全不动
+        // （原逐屏建 panel：副屏纯遮罩或同步启动台，随 multiScreenMode 退役——schema 键保留 decode 兼容）
+        guard let primary = NSScreen.screens.first else { return }
+        // §9.16：面板跨呼出常驻复用——已建面板则差量刷新即可（190 格全量重建 ~770ms
+        // 是呼出卡顿主因；差量 reloadGrid ~23ms）。首次呼出才建 panel + 装载。
+        if panels.first == nil || layoutView == nil {
+            let panel = Self.makePanel(for: primary)
+            panel.contentView?.addSubview(makeLauncherLayer(for: primary))
             panels.append(panel)
+            reloadGrid()
+            layoutView?.layoutSubtreeIfNeeded()   // §9.16：首帧布局也藏进不可见期（淡入首帧不再现排）
+            lap("panel + grid built (first)")
+        } else {
+            reloadGrid()
+            layoutView?.layoutSubtreeIfNeeded()   // §9.16：复用路同样先布局再上屏
+            lap("reloadGrid diff (reuse)")
         }
-        panels.forEach { $0.alphaValue = 0 }
-        panels.forEach { $0.orderFrontRegardless() }
-        NSApp.activate(ignoringOtherApps: true)
-        panels.last?.makeKey()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = Const.fadeIn
-            panels.forEach { $0.animator().alphaValue = 1 }
-        }
-        installMonitors()
+        lap("reloadGrid done")
 
-        // 索引：先用缓存即时显示，再异步重扫刷新
-        reloadGrid()
-        AppIndex.load { [weak self] in self?.reloadGrid() }
+        // 索引：异步重扫刷新（差量复用 ~20ms，中途微 hitch 可接受）
+        AppIndex.load { [weak self] in
+            self?.reloadGrid()
+            if CommandLine.arguments.contains("--open-probe") {
+                print("[open] rescan done → reloadGrid at +\(String(format: "%.0f", (CACurrentMediaTime() - t0) * 1000))ms")
+            }
+        }
+        lap("rescan scheduled")
 
         // 过渡效果（tech-design §8.2）：整层 alpha 淡入之外的效果层
         if let container = primaryContainer, let layout = layoutView {
@@ -112,6 +129,19 @@ final class PanelController: NSObject, NSTextFieldDelegate {
             lastEffect = effect
             TransitionEffects.show(effect, container: container, cells: layout.visibleCells)
         }
+        lap("transition effect applied")
+
+        panels.forEach { $0.alphaValue = 0 }
+        panels.forEach { $0.orderFrontRegardless() }
+        NSApp.activate(ignoringOtherApps: true)
+        panels.last?.makeKey()
+        lap("panel ordered front")
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = Const.fadeIn
+            panels.forEach { $0.animator().alphaValue = 1 }
+        }
+        installMonitors()
+        lap("fade started")
 
         // 搜索框聚焦（等面板成为 key window）
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
@@ -119,10 +149,14 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    /// 收起启动台，回到收拢态（桌面保持收拢，入口仍是 Dock 图标）
+    /// 收起启动台，回到收拢态（桌面保持收拢，入口仍是 Dock 图标）。
+    /// §9.16：面板/网格常驻复用——只淡出 + orderOut，不销毁 panel/layoutView/
+    /// backdrop/searchField（190 格重建 ~770ms 是呼出卡顿主因）；查询态清空，
+    /// 下次呼出差量 reloadGrid（~23ms）即出。
     func dismiss() {
         guard isVisible else { return }
         isVisible = false
+        NotificationCenter.default.post(name: Self.visibilityDidChangeNotification, object: nil)   // §9.8 即时遮挡重算
         removeMonitors()
         UsageStore.flush()   // 常用度统计落盘（tech-design §8.4：不阻塞退出路径）
 
@@ -130,13 +164,9 @@ final class PanelController: NSObject, NSTextFieldDelegate {
         let container = primaryContainer
         let cells = layoutView?.visibleCells ?? []
         let effect = SettingsCenter.shared.schema.transitionEffect
-        panels = []
-        primaryContainer = nil
-        layoutView = nil
-        folderOverlay = nil
-        searchField = nil
-        backdrop = nil
         query = ""
+        searchField?.stringValue = ""
+        closeFolderOverlay()
         // 过渡退场（Blinds 上滑 / Hush 收缩；Veil/Zoom 由整层 alpha 淡出承担）
         if let container {
             TransitionEffects.hide(effect, container: container, cells: cells)
@@ -222,15 +252,24 @@ final class PanelController: NSObject, NSTextFieldDelegate {
     }
 
     private func reloadGrid() {
+        let probe = CommandLine.arguments.contains("--open-probe")
+        let t0 = probe ? CACurrentMediaTime() : 0
+        func lap(_ tag: String, _ n: Int = 0) {
+            if probe { print("[open]   \(tag) +\(String(format: "%.1f", (CACurrentMediaTime() - t0) * 1000))ms\(n > 0 ? " n=\(n)" : "")") }
+        }
         replaceLayoutIfNeeded()
+        lap("replaceLayout")
         let entries = currentEntries()
+        lap("currentEntries", entries.count)
         layoutView?.update(entries: entries)
+        lap("update(entries)")
         layoutView?.needsLayout = true
         // 星球布局搜索时保持：球体把最佳匹配转到正面（tech-design §8.1 招牌交互）
         if !query.isEmpty, let sphere = layoutView as? SphereView, !entries.isEmpty {
             sphere.focus(index: 0)
         }
         backdrop?.refresh()
+        lap("backdrop refresh")
     }
 
     // MARK: 布局工厂与切换（tech-design §8.1）

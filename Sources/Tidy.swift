@@ -293,6 +293,11 @@ final class TidyController: NSObject {
         rebuildWindows()
         installObservers()
 
+        // 索引兜底加载：桌面层装载依赖 AppIndex，但此前只有「呼出启动台」和设置页
+        // 「重新扫描」两处会触发 load——启动即收拢/未呼出过启动台时桌面层永远空白
+        // （didUpdate 通知链早已就位，缺的是触发者）。load 为全量重扫+主线程广播，重复调用安全。
+        AppIndex.load()
+
         // 落幕节流：等各屏壁纸就绪（或超时）再淡入，避免淡入完成时还透着真桌面
         let pending = wallpaperWindows.count
         var revealed = false
@@ -387,7 +392,8 @@ final class TidyController: NSObject {
         wallpaperWindows.forEach { $0.orderOut(nil) }
         wallpaperWindows = []
         readyWallpaperCount = 0
-        for screen in NSScreen.screens {
+        // 多屏收敛（tech-design §9.3，2026-12-11 用户定案）：只处理主屏，副屏完全不动
+        if let screen = NSScreen.screens.first {
             wallpaperWindows.append(Self.makeWallpaperWindow(for: screen))
         }
         applyShelves()
@@ -415,7 +421,9 @@ final class TidyController: NSObject {
     }
 
     private func refreshWallpapers() {
-        for (window, screen) in zip(wallpaperWindows, NSScreen.screens) {
+        // 多屏收敛（tech-design §9.3）：壁纸层只上主屏
+        guard let screen = NSScreen.screens.first else { return }
+        for window in wallpaperWindows {
             guard let view = window.contentView as? WallpaperView else { continue }
             // 双路并发：截屏与壁纸文件谁先就绪先显示谁，落幕（尤其启动即收拢）不黑屏（M3 反馈）。
             // completionQueue: nil = 后台线程回调：就绪信号不经主队列（重入 RunLoop.run 不服务主队列），
@@ -460,6 +468,47 @@ final class TidyController: NSObject {
         }.joined(separator: " | ")
     }
 
+    /// 调试导出：跳舞引擎最近一帧姿势与格子基准 frame（--dance-dump 用）
+    var danceDebugDump: (poses: [(x: CGFloat, y: CGFloat, scale: Double, alpha: Double)], cell: CGRect)? {
+        wallpaperWindows.compactMap {
+            $0.contentView?.subviews.compactMap { $0 as? DesktopShelfView }.first?.danceDebugDump
+        }.first
+    }
+    /// 调试导出：图层实际渲染格心（transform 映射后，§9.5 投递诊断）
+    var danceDebugMappedCenters: [(x: CGFloat, y: CGFloat, scale: CGFloat)] {
+        wallpaperWindows.compactMap {
+            $0.contentView?.subviews.compactMap { $0 as? DesktopShelfView }.first?.danceDebugMappedCenters
+        }.first ?? []
+    }
+    /// 调试导出：0 号格子全量细节（frame/矩阵/姿势，§9.5 投递诊断）
+    var debugShelfForProbe: DesktopShelfView? {
+        wallpaperWindows.compactMap {
+            $0.contentView?.subviews.compactMap { $0 as? DesktopShelfView }.first
+        }.first
+    }
+    /// 自检/诊断：首屏桌面层跳舞引擎状态
+    var danceDebugState: String {
+        wallpaperWindows.compactMap {
+            $0.contentView?.subviews.compactMap { $0 as? DesktopShelfView }.first?.danceDebugState
+        }.joined(separator: " | ")
+    }
+    /// 调试导出：桌面层布局配置与类型（--dance-dump 用）
+    var layoutDebugDescription: String {
+        wallpaperWindows.compactMap {
+            $0.contentView?.subviews.compactMap { $0 as? DesktopShelfView }.first?.layoutDebugDescription
+        }.first ?? "no shelf"
+    }
+    /// 调试导出：各屏桌面层当前页格子 frame（--dance-dump 用）
+    var debugCellFrames: [String] {
+        wallpaperWindows.compactMap { win -> String? in
+            guard let shelf = win.contentView?.subviews.compactMap({ $0 as? DesktopShelfView }).first,
+                  let layout = shelf.layoutViewForDebug as? LauncherLayout,
+                  !layout.visibleCells.isEmpty else { return nil }
+            let frames = layout.visibleCells.map { "\($0.frame.origin.x),\($0.frame.origin.y)" }
+            return "shelf[\(shelf.bounds.size)]: \(frames.joined(separator: " ")) [danceState: \(shelf.danceDebugState)]"
+        }
+    }
+
     private static func makeWallpaperWindow(for screen: NSScreen) -> NSWindow {
         let window = WallpaperPanel(
             contentRect: screen.frame,
@@ -499,21 +548,115 @@ final class DesktopShelfView: NSView {
 
     /// 当前嵌入的排列布局（模式/标签设置变化时重建）
     private var layoutView: LauncherLayout?
-    /// 上次构建布局的配置（避免无关设置变更触发重建）
-    private var lastConfig: (mode: LayoutModeOption, labels: Bool)?
-    /// 桌面动效引擎（M5，tech-design §8.8；生命周期跟随本视图上/下屏）
-    private lazy var motion = DesktopMotionEngine { [weak self] in self?.layoutView }
+    /// 上次构建布局的配置（避免无关设置变更触发重建；分页态入列——
+    /// 静态网格(分页)↔跳舞网格(单页) 切换必须重建，metrics 无 didSet 不会自动生效，§9.4）
+    private var lastConfig: (mode: LayoutModeOption, labels: Bool, paging: Bool)?
+    /// §9.12：布局重建待执行标记（合并同一拍内的连续 refresh 触发）
+    private var rebuildPending = false
+    /// §9.13：待重建配置存档（async 闭包与同步 flush 共用同一份参数）
+    private var pendingRebuild: (mode: LayoutModeOption, labels: Bool, paging: Bool)?
+    /// 桌面跳舞引擎（tech-design §9.1：桌面呈现 = 跳舞时驱动格子跳编舞；M5 动效引擎退役）
+    private lazy var dance = DanceEngine { [weak self] in self?.layoutView }
+    /// 自检/诊断：跳舞引擎状态
+    var danceDebugState: String { dance.debugState }
+    /// §9.6：贪吃蛇自己玩拖动转向——game+human 时格子不命中测试（点击不误启动），
+    /// 按住拖过阈值取主轴方向；每次触发后重置起点支持连续转向（对齐 Windows DanceStage）
+    private var snakeDragOrigin: NSPoint?
+    override func mouseDown(with event: NSEvent) {
+        if dance.snakeInputActive {
+            snakeDragOrigin = convert(event.locationInWindow, from: nil)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        if dance.snakeInputActive {
+            guard let o = snakeDragOrigin else { return }
+            let p = convert(event.locationInWindow, from: nil)
+            let dx = p.x - o.x, dy = p.y - o.y
+            if abs(dx) >= 24 || abs(dy) >= 24 {
+                if abs(dx) >= abs(dy) { SnakeGame.setDir(dx > 0 ? 1 : -1, 0) }
+                else { SnakeGame.setDir(0, dy > 0 ? 1 : -1) }
+                snakeDragOrigin = p
+            }
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+    override func mouseUp(with event: NSEvent) {
+        snakeDragOrigin = nil
+        if !dance.snakeInputActive { super.mouseUp(with: event) }
+    }
+    /// 调试导出：跳舞引擎最近一帧姿势与格子基准 frame（--dance-dump 用）
+    var danceDebugDump: (poses: [(x: CGFloat, y: CGFloat, scale: Double, alpha: Double)], cell: CGRect)? {
+        layoutView?.visibleCells.isEmpty == false ? (dance.debugPoses, dance.debugCellFrame) : nil
+    }
+    /// 调试导出：图层实际渲染格心（transform 映射后，§9.5 投递诊断）
+    var danceDebugMappedCenters: [(x: CGFloat, y: CGFloat, scale: CGFloat)] { dance.debugCellMappedCenters }
+    /// 调试导出：0 号格子全量细节（§9.5 投递诊断）
+    var probeCell0Detail: String {
+        guard let grid = layoutView, let cell = grid.visibleCells.first else { return "no cells" }
+        // §9.12：读舞姿层（view layer 仿射被 AppKit 周期重置，不再承载舞姿）
+        let g = cell as? GridCell
+        let m = g?.dancePoseLayer.affineTransform() ?? .identity
+        let pose = dance.debugPoses.first ?? (0, 0, 0, 0)
+        let pl = g?.dancePoseLayer
+        let plInfo = " poseLayer: hidden=\(pl?.isHidden ?? true) contents=\(pl?.contents != nil) bounds=\(pl.map { "\($0.bounds.size)" } ?? "?") pos=\(pl.map { "\($0.position)" } ?? "?") iconViewHidden=\(g.map { $0.iconView.isHidden } ?? false) cellHidden=\(cell.isHidden)"
+        let ll = g?.dancePoseLabelLayer
+        var llInfo = " labelLayer: hidden=\(ll?.isHidden ?? true) contents=\(ll?.contents != nil) frame=\(ll.map { "\($0.frame)" } ?? "?")"
+        // §9.15 复测：contents 非 nil 不代表非空（全透明位图=标签永不显示）——采样 alpha 覆盖率
+        if let cg = ll?.contents as! CGImage? {
+            let w = 8, h = 4
+            if let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                let buf = ctx.data!.assumingMemoryBound(to: UInt8.self)
+                let opaque = (0..<w*h).filter { buf[$0*4+3] > 40 }.count
+                llInfo += " pxOpaque=\(opaque)/\(w*h) dims=\(cg.width)x\(cg.height)"
+            }
+        }
+        return "frame=\(cell.frame) gridBounds=\(grid.bounds) gridFrame=\(grid.frame)" + plInfo + llInfo + " " +
+            "m=(a:\(String(format: "%.3f", m.a)),b:\(String(format: "%.3f", m.b)),c:\(String(format: "%.3f", m.c)),d:\(String(format: "%.3f", m.d)),tx:\(String(format: "%.1f", m.tx)),ty:\(String(format: "%.1f", m.ty))) " +
+            "pose0=(\(String(format: "%.1f", pose.0)),\(String(format: "%.1f", pose.1)),sc:\(String(format: "%.2f", pose.2)))"
+    }
+    /// 调试导出：子视图树（递归类名+frame，找多余渲染层）
+    var probeViewTree: String {
+        func walk(_ v: NSView, depth: Int) -> String {
+            let ind = String(repeating: "  ", count: depth)
+            var s = "\n\(ind)\(String(describing: type(of: v))) frame=(\(v.frame.origin.x.rounded()),\(v.frame.origin.y.rounded()),\(v.frame.width.rounded()),\(v.frame.height.rounded())) hidden=\(v.isHidden) sub=\(v.subviews.count)"
+            if depth < 4 {
+                for sub in v.subviews { s += walk(sub, depth: depth + 1) }
+            }
+            return s
+        }
+        return walk(self, depth: 0)
+    }
 
     override var isFlipped: Bool { true }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { motion.start() } else { motion.stop() }
+        // 引擎生命周期跟随桌面层上/下屏（遮挡轮询与停帧语义在引擎内部）
+        dance.setVisible(window != nil)
+    }
+
+    /// 跳舞态图标飞离布局位：AppKit hitTest 走 frame（不感知 layer 变换），
+    /// 用引擎的逆变换命中找真实被点的格子（双击打开语义保持）。
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // §9.6：game+human 自己玩——格子不命中测试（拖动转向直达舞台，点击不误启动图标）
+        if dance.snakeInputActive { return self }
+        if SettingsCenter.shared.schema.desktopPresentation == "dance", let layout = layoutView {
+            let local = layout.convert(point, from: self)
+            if let cell = dance.hitCell(at: local) { return cell }
+        }
+        return super.hitTest(point)
     }
 
     /// 收拢时保持桌面显示的条目：ShowAll 开 = 全部应用与文件；关 = 逐个勾选清单
     /// （文件夹不参与钉选；M4.1 desktopShelfShowAll，PRD §7.1）
     func refresh() {
+        if ProcessInfo.processInfo.arguments.contains("--dance-probe") {
+            print("[refresh] called on \(ObjectIdentifier(self).hashValue) lastConfig=\(lastConfig != nil) pending=\(rebuildPending)")
+        }
         let base = AppIndex.entries.filter {
             ($0.kind == .app || $0.kind == .desktopFile) && $0.folderID == nil
         }
@@ -525,29 +668,50 @@ final class DesktopShelfView: NSView {
             pinned = base.filter { visible.contains($0.hiddenKey) }
         }
 
-        // 排列解析：follow = 启动台当前模式（tech-design §8.6 desktopShelfLayout）
+        // 排列解析：跳舞/游戏呈现固定用 GridView 作 home 提供者（§9.1/§9.6）；静态排列 = follow 语义
         let s = SettingsCenter.shared.schema
-        let mode: LayoutModeOption = s.desktopShelfLayout == .follow
-            ? s.layoutMode
-            : LayoutModeOption(rawValue: s.desktopShelfLayout.rawValue) ?? .grid
-        let labels = s.desktopShelfLabels
+        let isDance = s.desktopPresentation == "dance" || s.desktopPresentation == "game"
+        // §9.6：game 呈现强制 snake 模式（舞动作下拉不外露该模式）
+        let danceModeKey = s.desktopPresentation == "game" ? "snake" : s.desktopDanceMode
+        let mode: LayoutModeOption = isDance ? .grid
+            : (s.desktopShelfLayout == .follow
+                ? s.layoutMode
+                : LayoutModeOption(rawValue: s.desktopShelfLayout.rawValue) ?? .grid)
+        // §9.19：名称标签分流——静态排列用 desktopShelfLabels（默认开），
+        // 跳舞/游戏用 desktopDanceLabels（默认关：移动标签是噪音且破坏拼形轮廓）
+        let labels = isDance ? s.desktopDanceLabels : s.desktopShelfLabels
 
-        // 排列模式或标签开关变了 → 重建布局实例（度量注入桌面语境）
-        if layoutView == nil || lastConfig.map({ $0.mode != mode || $0.labels != labels }) ?? true {
-            layoutView?.removeFromSuperview()
-            let view = Self.makeLayout(mode)
-            view.context = .desktop
-            view.metrics = .desktop(labels: labels)
-            view.frame = bounds
-            view.autoresizingMask = [.width, .height]
-            addSubview(view)
-            layoutView = view
-            lastConfig = (mode, labels)
+        // 排列模式或标签/分页态变了 → 重建布局实例（§9.4：跳舞单页、静态分页）
+        // §9.11：重建包裹禁隐式动画（呈现切换闪动卡顿）
+        // §9.12：重建移出点击事件栈——同步重建（几何计算+全格子布局+layer 树重建）
+        // 是「切桌面排列卡顿」主因；下一拍 async 直接执行重建体并重新装载，
+        // rebuildPending 合并连续触发（async 体内先清标记再重建，防无限重调度）
+        if layoutView == nil || lastConfig.map({ $0.mode != mode || $0.labels != labels || $0.paging != !isDance }) ?? true {
+            // §9.13：自检/诊断模式重建同步执行——手动 RunLoop.run 不服务主队列 async，
+            // async 路径在自检里永不执行（layoutView 恒 nil / lastConfig 恒旧），必须显式同步
+            if CommandLine.arguments.contains("--self-test") {
+                pendingRebuild = (mode, labels, !isDance)
+                rebuildPending = true   // flush 的 guard 依赖此标记
+                flushPendingRebuild()
+                return
+            }
+            let m = mode, lb = labels, pg = !isDance
+            pendingRebuild = (m, lb, pg)
+            if !rebuildPending {
+                rebuildPending = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    // §9.14：不在闭包里清 rebuildPending——flush 的 guard 依赖此标记，
+                    // 闭包预清会让 flush 永远早退（§9.13 回归：桌面层重建静默失效）
+                    self.flushPendingRebuild()   // 清标记 + 重建 + 装载条目 + configure
+                }
+            }
+            return
         }
 
         // Grid 模式按桌面层独立顺序键重排（tech-design §8.6 desktopShelfOrder）；
         // 几何排列（蜂窝/圆盘/星球）由布局内部按常用度排序，Shelf 保持输入顺序
-        let ordered: [Entry]
+        var ordered: [Entry]
         if let grid = layoutView as? GridView {
             ordered = DesktopShelfOrder.applied(to: pinned.map { $0.hiddenKey })
                 .compactMap { key in pinned.first { $0.hiddenKey == key } }
@@ -556,17 +720,21 @@ final class DesktopShelfView: NSView {
         } else {
             ordered = pinned
         }
+
+        // 跳舞图标个数上限（§9.1 对齐 Windows DanceCountLimit：0=全部）
+        // 注意顺序（tech-design §9.3）：configure（触发 startEntrance 捕获格子 frame 作入场起点）
+        // 必须在布局重建+立即布局之后——否则静态(星球)切跳舞时入场起点捕获的是旧散布位
+        if isDance {
+            let cnt = s.desktopDanceIconCount
+            if cnt > 0, ordered.count > cnt { ordered = Array(ordered.prefix(cnt)) }
+            (layoutView as? GridView)?.deferCellShow = true   // §9.11 新格子首拍显形
+        } else {
+            (layoutView as? GridView)?.deferCellShow = false
+        }
         layoutView?.onActivate = { [weak self] entry in
-            let launch = {
-                NSWorkspace.shared.open(entry.path)
-                UsageStore.increment(key: entry.hiddenKey)
-            }
-            // 桌面动效开启时：格子飞向屏幕中心淡出，动画完成才真正启动（tech-design §8.8）
-            if SettingsCenter.shared.schema.desktopMotionEnabled, let self {
-                self.motion.flyOut(entry: entry, activate: launch)
-            } else {
-                launch()
-            }
+            // 双击启动（M5 双击飞出随动效引擎退役——Windows 跳舞/静态均为直接启动语义）
+            NSWorkspace.shared.open(entry.path)
+            UsageStore.increment(key: entry.hiddenKey)
         }
         layoutView?.update(entries: ordered)
 
@@ -575,10 +743,48 @@ final class DesktopShelfView: NSView {
         // frame = .zero，肉眼不可见（自检因 RunLoop 高频活动而掩盖了此问题）。
         // 此处显式立即布局，不依赖窗口事件。
         layoutView?.layoutSubtreeIfNeeded()
+
+        if isDance {
+            dance.configure(entries: ordered, danceMode: danceModeKey)
+        } else {
+            dance.deactivate()   // 切回静态排列：停引擎并复位格子变换（不重建阴影）
+        }
+    }
+
+    /// §9.13：同步冲刷待重建（自检/诊断用手动 RunLoop 不服务主队列 async，需显式驱动）
+    func flushPendingRebuild() {
+        if ProcessInfo.processInfo.arguments.contains("--dance-probe") {
+            print("[flush] on \(ObjectIdentifier(self).hashValue) pending=\(rebuildPending) cfg=\(pendingRebuild != nil)")
+        }
+        guard rebuildPending, let cfg = pendingRebuild else { return }
+        rebuildPending = false
+        rebuildLayout(mode: cfg.mode, labels: cfg.labels, paging: cfg.paging)
+        refresh()   // 重建完成后装载条目 + configure
+    }
+
+    /// §9.12：布局实例同步重建（含禁动画包裹）——refresh 的 async 分支调用
+    private func rebuildLayout(mode: LayoutModeOption, labels: Bool, paging: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layoutView?.removeFromSuperview()
+        let view = Self.makeLayout(mode)
+        view.context = .desktop
+        view.metrics = .desktop(labels: labels, paging: paging)
+        view.frame = bounds
+        view.autoresizingMask = [.width, .height]
+        addSubview(view)
+        layoutView = view
+        lastConfig = (mode, labels, paging)
+        CATransaction.commit()
     }
 
     /// 自检/诊断：当前装载条目数
     var layoutItemCount: Int { layoutView?.itemCount ?? 0 }
+
+    /// §9.13 诊断：refresh 内部状态快照（自检舞蹈段 0/0 排查用）
+    var shelfDebugRefreshState: String {
+        "lastConfig=\(lastConfig.map { "\($0.mode) labels=\($0.labels) paging=\($0.paging)" } ?? "nil") rebuildPending=\(rebuildPending) visibleKeys=\(DesktopVisibleStore.keys.count) presentation=\(SettingsCenter.shared.schema.desktopPresentation)"
+    }
     /// 自检/诊断：布局视图本体（像素级诊断用）
     var layoutViewForDebug: NSView? { layoutView }
     /// 自检/诊断：模式、布局类型与装载情况

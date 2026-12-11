@@ -163,8 +163,13 @@ enum AppIndex {
     /// 注意 NSWorkspace 返回的是共享缓存实例，必须 copy 后再改 size。
     /// 内存缓存（path → 图标）：每次呼出的重扫不再重复生成图标（171 项生成要数百毫秒~秒级）
     private static var iconCache: [String: NSImage] = [:]
+    /// 图标缓存锁：load 可能并发（tidyOn 兜底加载 + 启动台呼出重扫），scan 在后台线程跑，
+    /// 无锁并发写 static 字典会随机 Fatal error（Index out of range / 容器内部损坏）
+    private static let iconCacheLock = NSLock()
 
     private static func normalizedIcon(for path: String) -> NSImage {
+        iconCacheLock.lock()
+        defer { iconCacheLock.unlock() }
         if let cached = iconCache[path] { return cached }
         let icon = NSWorkspace.shared.icon(forFile: path).copy() as! NSImage
         icon.size = NSSize(width: 128, height: 128)

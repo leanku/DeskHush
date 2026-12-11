@@ -151,10 +151,18 @@ struct SettingsSchema: Codable {
     var menuBarResident: Bool = true
     var desktopShelfEnabled: Bool = true   // 桌面钉选层总开关（PRD §7.1；关 = 桌面层整体禁用）
     var desktopShelfLayout: ShelfLayoutOption = .follow   // 桌面层排列模式（M4，独立于启动台）
-    var desktopShelfLabels: Bool = true    // 桌面层名称标签（M4.3 默认开，与启动台观感一致；PRD §7.1）
+    var desktopShelfLabels: Bool = true    // 静态排列名称标签（§9.19 默认开：静态场景名称是主要识别信息）
+    var desktopDanceLabels: Bool = false   // 跳舞/游戏名称标签（§9.19 默认关：动起来的标签是视觉噪音且破坏拼形轮廓）
     var desktopShelfShowAll: Bool = false  // 桌面层显示全部（开 = 免逐个勾选，PRD §7.1）
-    var desktopMotionEnabled: Bool = false   // 桌面动效总开关（M5，默认关，功耗优先，PRD §4）
-    var desktopMotionIntensity: MotionIntensity = .medium   // 动效强度三档（默认中）
+    var desktopMotionEnabled: Bool = false   // M5 旧键（已被桌面呈现取代）：保留仅为老设置文件 decode 兼容
+    var desktopMotionIntensity: MotionIntensity = .medium
+    var desktopPresentation: String = "layout"   // 桌面呈现（§9.1）：layout 静态排列 / dance 跳舞（game 贪吃蛇预留 P1b）
+    var desktopDanceMode: String = "line"        // 舞动作：line 列队 / wave 人浪 / popping 机械舞 / flash 闪身步
+    var desktopDanceAmplitude: Double = 1.0      // 舞幅度倍率 0.5~2.0
+    var desktopDanceSpeed: Double = 1.0          // 舞速度倍率 0.5~2.0（作用于节拍推进）
+    var desktopDanceIconSize: Double = 1.0       // 跳舞图标大小倍率 0.5~2.0
+    var desktopDanceIconCount: Int = 48          // 跳舞图标个数上限 0=全部（§9.4：默认对齐 DesktopDance 48）
+    var desktopSnakePlay: String = "ai"          // 贪吃蛇操作方式（§9.6，仅 game 呈现）：ai=AI 演示 / human=自己玩
     var interfaceLanguage: InterfaceLanguage = .system
 
     // 启动台 · 内容
@@ -193,9 +201,17 @@ extension SettingsSchema {
         desktopShelfEnabled = try c.decodeIfPresent(Bool.self, forKey: .desktopShelfEnabled) ?? desktopShelfEnabled
         desktopShelfLayout = try c.decodeIfPresent(ShelfLayoutOption.self, forKey: .desktopShelfLayout) ?? desktopShelfLayout
         desktopShelfLabels = try c.decodeIfPresent(Bool.self, forKey: .desktopShelfLabels) ?? desktopShelfLabels
+        desktopDanceLabels = try c.decodeIfPresent(Bool.self, forKey: .desktopDanceLabels) ?? desktopDanceLabels   // §9.19
         desktopShelfShowAll = try c.decodeIfPresent(Bool.self, forKey: .desktopShelfShowAll) ?? desktopShelfShowAll
         desktopMotionEnabled = try c.decodeIfPresent(Bool.self, forKey: .desktopMotionEnabled) ?? desktopMotionEnabled
         desktopMotionIntensity = try c.decodeIfPresent(MotionIntensity.self, forKey: .desktopMotionIntensity) ?? desktopMotionIntensity
+        desktopPresentation = try c.decodeIfPresent(String.self, forKey: .desktopPresentation) ?? desktopPresentation
+        desktopDanceMode = try c.decodeIfPresent(String.self, forKey: .desktopDanceMode) ?? desktopDanceMode
+        desktopDanceAmplitude = try c.decodeIfPresent(Double.self, forKey: .desktopDanceAmplitude) ?? desktopDanceAmplitude
+        desktopDanceSpeed = try c.decodeIfPresent(Double.self, forKey: .desktopDanceSpeed) ?? desktopDanceSpeed
+        desktopDanceIconSize = try c.decodeIfPresent(Double.self, forKey: .desktopDanceIconSize) ?? desktopDanceIconSize
+        desktopDanceIconCount = try c.decodeIfPresent(Int.self, forKey: .desktopDanceIconCount) ?? desktopDanceIconCount
+        desktopSnakePlay = try c.decodeIfPresent(String.self, forKey: .desktopSnakePlay) ?? desktopSnakePlay
         interfaceLanguage = try c.decodeIfPresent(InterfaceLanguage.self, forKey: .interfaceLanguage) ?? interfaceLanguage
         displayMode = try c.decodeIfPresent(DisplayMode.self, forKey: .displayMode) ?? displayMode
         layoutMode = try c.decodeIfPresent(LayoutModeOption.self, forKey: .layoutMode) ?? layoutMode
@@ -347,6 +363,11 @@ final class SettingsCenter {
 
 final class SettingsWindowController: NSWindowController {
 
+    /// §9.11：滚动页文档容器——flipped 使原点在左上角，内容自上而下（普通 NSView 会沉底）
+    private final class FlippedDocView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
     static let shared = SettingsWindowController()
 
     private var hiddenRows: [String] = []
@@ -354,20 +375,33 @@ final class SettingsWindowController: NSWindowController {
     private var desktopRows: [String] = []
     private var desktopTable: NSTableView?
     private var rescanButton: NSButton?
+    /// 舞动滑杆数值标签（§9.5：key → 标签，拖动实时更新）
+    private var danceSliderLabels: [String: NSTextField] = [:]
+    // §9.7：桌面页级联行引用（key: layout/danceMode/snakePlay/iconSize/iconCount/amplitude/speed/controls）
+    private var cascadeRows: [String: (sep: NSView, row: NSView)] = [:]
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 700),
-            styleMask: [.titled, .closable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 520),
+            // §9.16：miniaturizable 补齐标准三色灯（黄键可用，绿键随固定尺寸置灰——与其他 Mac 应用一致）
+            styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.title = "DeskHush 设置"
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 560, height: 690)
         window.center()
         self.init(window: window)
-        window.contentView = makeTabs()
+        let root = makeSidebar()
+        window.contentView = root
+        // 关键：contentView 用约束锁尺寸。否则窗口首布局会把 frame 重算成子树 fittingSize
+        // （实测缩成 863×77），导致设置窗只剩一条。
+        root.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            root.widthAnchor.constraint(equalToConstant: 640),
+            root.heightAnchor.constraint(equalToConstant: 520),
+        ])
+        print("[debug] after contentView: \(window.frame)")
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsChanged),
             name: SettingsCenter.changedNotification, object: nil
@@ -387,23 +421,182 @@ final class SettingsWindowController: NSWindowController {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    // MARK: 页签
+    // MARK: 左侧导航（tech-design §9.2，对齐 Windows §8.25 Win11 设置风：左栏 172pt + 右内容区，
+    //       窗口 640×520 固定，页面套 NSScrollView 超高滚动——取代旧 NSTabView 顶部页签）
 
-    private func makeTabs() -> NSView {
-        let tabs = NSTabView(frame: NSRect(x: 0, y: 0, width: 560, height: 700))
-        tabs.addTabViewItem(tab("通用", build: buildGeneralTab))
-        tabs.addTabViewItem(tab("桌面", build: buildDesktopTab))
-        tabs.addTabViewItem(tab("启动台", build: buildLauncherTab))
-        tabs.addTabViewItem(tab("快捷键", build: buildHotkeysTab))
-        return tabs
+    private var pages: [NSScrollView] = []
+    private var navWraps: [NSView] = []
+    private var navBars: [NSView] = []
+
+    private func makeSidebar() -> NSView {
+        // §9.13：重建（一键复原 rebuildAllControls）语义 = 全量替换——状态数组必须清空，
+        // 否则 pages 含新旧两套 scroll，showPage 显形的是已脱离窗口层级的旧页 → 右侧空白
+        pages = []
+        navWraps = []
+        navBars = []
+        danceSliderLabels = [:]
+        let root = NSView()
+
+        // 左导航栏
+        let nav = NSView()
+        nav.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(nav)
+
+        let appTitle = label("DeskHush")
+        appTitle.font = .systemFont(ofSize: 15, weight: .semibold)
+        appTitle.translatesAutoresizingMaskIntoConstraints = false
+        nav.addSubview(appTitle)
+
+        let titles = ["通用", "桌面", "启动台", "快捷键", "关于"]
+        var previous: NSView?
+        for (i, t) in titles.enumerated() {
+            let (wrap, bar) = makeNavItem(title: t, index: i)
+            nav.addSubview(wrap)
+            NSLayoutConstraint.activate([
+                wrap.leadingAnchor.constraint(equalTo: nav.leadingAnchor, constant: 12),
+                wrap.trailingAnchor.constraint(equalTo: nav.trailingAnchor, constant: -12),
+                wrap.heightAnchor.constraint(equalToConstant: 32),
+            ])
+            if let p = previous {
+                wrap.topAnchor.constraint(equalTo: p.bottomAnchor, constant: 4).isActive = true
+            } else {
+                wrap.topAnchor.constraint(equalTo: appTitle.bottomAnchor, constant: 14).isActive = true
+            }
+            previous = wrap
+            navWraps.append(wrap)
+            navBars.append(bar)
+        }
+        NSLayoutConstraint.activate([
+            appTitle.leadingAnchor.constraint(equalTo: nav.leadingAnchor, constant: 16),
+            appTitle.topAnchor.constraint(equalTo: nav.topAnchor, constant: 16),
+        ])
+
+        // 右内容区：每页一个 scroll（预建，切换 isHidden 保持表单状态）
+        let builders: [() -> NSView] = [buildGeneralTab, buildDesktopTab, buildLauncherTab, buildHotkeysTab, buildAboutTab]
+        let host = NSView()
+        host.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(host)
+        for build in builders {
+            // §9.11：文档容器必须 flipped——非 flipped 的 documentView 在 NSScrollView 里
+            // 以左下角为原点，内容短于视口时沉底显示（顶部空一片）
+            let doc = FlippedDocView()
+            doc.translatesAutoresizingMaskIntoConstraints = false
+            pinStack([build()], into: doc)
+            let scroll = NSScrollView()
+            scroll.documentView = doc
+            scroll.hasVerticalScroller = true
+            scroll.drawsBackground = false
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            host.addSubview(scroll)
+            NSLayoutConstraint.activate([
+                scroll.topAnchor.constraint(equalTo: host.topAnchor),
+                scroll.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+                scroll.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                scroll.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+                // 自适配 documentView：顶/宽 required 锚视口；底锚低优先级（内容短→填满视口，
+                // 内容长→内容链 required 赢过底锚 → documentView 被撑高出现滚动）
+                doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+                doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+                doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            ])
+            let lowBottom = doc.bottomAnchor.constraint(equalTo: scroll.contentView.bottomAnchor)
+            lowBottom.priority = NSLayoutConstraint.Priority(250)   // 内容链 required 会赢过它 → 滚动
+            lowBottom.isActive = true
+            scroll.isHidden = !pages.isEmpty
+            pages.append(scroll)
+        }
+        NSLayoutConstraint.activate([
+            nav.topAnchor.constraint(equalTo: root.topAnchor),
+            nav.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            nav.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            nav.widthAnchor.constraint(equalToConstant: 172),
+            host.topAnchor.constraint(equalTo: root.topAnchor),
+            host.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            host.leadingAnchor.constraint(equalTo: nav.trailingAnchor),
+            host.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+        ])
+
+        // 导航与内容区之间的分隔线
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(sep)
+        NSLayoutConstraint.activate([
+            sep.leadingAnchor.constraint(equalTo: nav.trailingAnchor),
+            sep.topAnchor.constraint(equalTo: root.topAnchor),
+            sep.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+
+        showPage(0)
+        return root
     }
 
-    private func tab(_ title: String, build: () -> NSView) -> NSTabViewItem {
-        let item = NSTabViewItem(identifier: title)
-        item.label = title
-        item.view = build()
-        return item
+    /// 导航项（hover 浅灰 / 选中白底圆角 + 左侧强调条；AppKit 事件必须由 NSView 子类承接）
+    private final class NavItemView: NSView {
+        var onSelect: (() -> Void)?
+        var isSelected = false { didSet { applyState(hovering: hovering) } }
+        private var hovering = false { didSet { applyState(hovering: hovering) } }
+        let bar = NSView()
+
+        init(title: String) {
+            super.init(frame: .zero)
+            // frame 式 init 默认 translates=true → 引擎生成 required 的 width/height==0
+            // 自适应约束，压掉外部的 leading/trailing/height 锚点约束（实测导航项 0×0 隐身）
+            translatesAutoresizingMaskIntoConstraints = false
+            wantsLayer = true
+            layer?.cornerRadius = 6
+            bar.wantsLayer = true
+            bar.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            bar.layer?.cornerRadius = 1.5
+            bar.isHidden = true
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(bar)
+            let lb = NSTextField(labelWithString: title)
+            lb.font = .systemFont(ofSize: 13)
+            lb.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(lb)
+            NSLayoutConstraint.activate([
+                bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+                bar.centerYAnchor.constraint(equalTo: centerYAnchor),
+                bar.widthAnchor.constraint(equalToConstant: 3),
+                bar.heightAnchor.constraint(equalToConstant: 18),
+                lb.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+                lb.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        }
+
+        required init?(coder: NSCoder) { fatalError("unsupported") }
+
+        override func mouseDown(with event: NSEvent) { onSelect?() }
+        override func mouseEntered(with event: NSEvent) { hovering = true }
+        override func mouseExited(with event: NSEvent) { hovering = false }
+
+        private func applyState(hovering: Bool) {
+            bar.isHidden = !isSelected
+            if isSelected {
+                layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            } else if hovering {
+                layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
     }
+
+    private func makeNavItem(title: String, index: Int) -> (wrap: NavItemView, bar: NSView) {
+        let wrap = NavItemView(title: title)
+        wrap.onSelect = { [weak self] in self?.showPage(index) }
+        return (wrap, wrap.bar)
+    }
+
+    private func showPage(_ idx: Int) {
+        for (i, p) in pages.enumerated() { p.isHidden = i != idx }
+        for (i, wrap) in navWraps.enumerated() {
+            (wrap as? NavItemView)?.isSelected = i == idx
+        }
+    }
+
+    // MARK: 关于（tech-design §9.2，文案与 Windows Strings 同源）
 
     // MARK: 行结构（M4.6 重排：标题+副说明左侧堆叠左对齐，控件统一右对齐；tech-design §8.9）
 
@@ -487,7 +680,8 @@ final class SettingsWindowController: NSWindowController {
         return wrap
     }
 
-    /// 把行序列垂直串联（元素自带留白，间距 0），水平与容器边距对齐
+    /// 把行序列垂直串联（元素自带留白，间距 0），水平与容器边距对齐。
+    /// 尾行 bottom pin 容器：documentView 高度由内容驱动（§9.2 页面套 NSScrollView 超高滚动）。
     private func pinStack(_ views: [NSView], into container: NSView, top: CGFloat = 16) {
         var previous: NSView?
         for view in views {
@@ -503,6 +697,10 @@ final class SettingsWindowController: NSWindowController {
                 view.topAnchor.constraint(equalTo: container.topAnchor, constant: top).isActive = true
             }
             previous = view
+        }
+        if let last = previous {
+            // required equal：documentView 高度 = 内容高（内容长→滚动，短→clipView 顶部对齐）
+            last.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16).isActive = true
         }
     }
 
@@ -547,7 +745,85 @@ final class SettingsWindowController: NSWindowController {
         return popup
     }
 
-    // MARK: 通用（M4.6：启动常驻 + 语言 + 多屏并入）
+    // MARK: 关于（§9.2 对齐 Windows §8.26：hero + 字段行 + 版权）
+
+    private func buildAboutTab() -> NSView {
+        let container = NSView()
+        let s = SettingsCenter.shared.schema
+
+        // hero：应用名 + 标语 + 版本
+        let name = label("DeskHush")
+        name.font = .systemFont(ofSize: 24, weight: .bold)
+        let tagline = label("让桌面安静下来")
+        tagline.font = .systemFont(ofSize: 13)
+        tagline.textColor = .secondaryLabelColor
+        let version = label("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")")
+        version.font = .systemFont(ofSize: 11)
+        version.textColor = .secondaryLabelColor
+
+        func fieldRow(_ title: String, value: String, link: Bool = false) -> NSView {
+            let row = NSView()
+            let t = label(title)
+            t.font = .systemFont(ofSize: 12)
+            t.textColor = .secondaryLabelColor
+            t.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(t)
+            let v: NSTextField
+            if link {
+                v = NSTextField(labelWithString: value)
+                v.textColor = .linkColor
+                let click = NSClickGestureRecognizer(target: self, action: #selector(aboutLinkClicked(_:)))
+                v.addGestureRecognizer(click)
+                objc_setAssociatedObject(v, &Self.aboutLinkKey, value, .OBJC_ASSOCIATION_RETAIN)
+            } else {
+                v = label(value)
+                v.font = .systemFont(ofSize: 12)
+            }
+            v.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(v)
+            NSLayoutConstraint.activate([
+                t.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 4),
+                t.topAnchor.constraint(equalTo: row.topAnchor, constant: 6),
+                t.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -6),
+                v.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 96),
+                v.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            ])
+            return row
+        }
+
+        let copyright = label("© 2026 Leanku · DeskHush")
+        copyright.font = .systemFont(ofSize: 11)
+        copyright.textColor = .tertiaryLabelColor
+
+        pinStack([
+            name,
+            tagline,
+            version,
+            separator(),
+            fieldRow("作者", value: "Leanku"),
+            separator(),
+            fieldRow("项目主页", value: "https://github.com/leanku/DeskHush", link: true),
+            separator(),
+            fieldRow("联系", value: "leanku@hotmail.com"),
+            separator(),
+            fieldRow("许可", value: "MIT License"),
+            separator(),
+            copyright,
+        ], into: container)
+        _ = s
+        return container
+    }
+
+    private static var aboutLinkKey: UInt8 = 0
+
+    @objc private func aboutLinkClicked(_ g: NSClickGestureRecognizer) {
+        guard let v = g.view as? NSTextField,
+              let url = objc_getAssociatedObject(v, &Self.aboutLinkKey) as? String,
+              let u = URL(string: url) else { return }
+        NSWorkspace.shared.open(u)
+    }
+
+    // MARK: 通用（M4.6：启动常驻 + 语言 + 多屏并入；§9.2 一键复原）
 
     private func buildGeneralTab() -> NSView {
         let container = NSView()
@@ -561,11 +837,8 @@ final class SettingsWindowController: NSWindowController {
             selectedIndex: InterfaceLanguage.allCases.firstIndex(of: SettingsCenter.shared.schema.interfaceLanguage) ?? 0,
             action: #selector(languageChanged(_:))
         )
-        let multi = popup(
-            options: MultiScreenMode.allCases.map { ($0.title, true) },
-            selectedIndex: MultiScreenMode.allCases.firstIndex(of: SettingsCenter.shared.schema.multiScreenMode) ?? 0,
-            action: #selector(multiScreenChanged(_:))
-        )
+        let reset = NSButton(title: "复原默认配置", target: self, action: #selector(resetDefaultsClicked(_:)))
+        reset.bezelStyle = .rounded
         pinStack([
             formRow(title: "开机启动", subtitle: "登录时自动运行 DeskHush", control: launch),
             separator(),
@@ -575,42 +848,114 @@ final class SettingsWindowController: NSWindowController {
             separator(),
             formRow(title: "界面语言", subtitle: "菜单栏菜单与设置窗口的语言", control: lang),
             separator(),
-            formRow(title: "副屏显示", subtitle: "副屏盖模糊遮罩，或同步显示完整启动台", control: multi),
+            formRow(title: "一键复原", subtitle: "将所有设置恢复为默认值；桌面勾选清单与排列顺序保留", control: reset),
         ], into: container)
         return container
+    }
+
+    /// 一键复原（对齐 Windows m68z：确认框 → 写默认 schema → 全链刷新；
+    /// 只复位 settings 整包——隐藏/勾选/排序/常用度等用户数据键不动，与 Windows 同语义）
+    @objc private func resetDefaultsClicked(_ sender: NSButton) {
+        let alert = NSAlert()
+        alert.messageText = "复原默认配置"
+        alert.informativeText = "将所有设置恢复为默认值？此操作不可撤销。"
+        alert.addButton(withTitle: "复原")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window!) { resp in
+            guard resp == .alertFirstButtonReturn else { return }
+            SettingsCenter.shared.update { $0 = SettingsSchema() }
+            self.rebuildAllControls()
+        }
+    }
+
+    /// 复原后重建全部页面控件（表单值与 schema 对齐）
+    private func rebuildAllControls() {
+        window?.contentView = makeSidebar()
     }
 
     // MARK: 桌面（M4.6：钉选层 + 动效归位独立页签，原挤在通用页的「桌面显示」组整体迁入）
 
     private func buildDesktopTab() -> NSView {
         let container = NSView()
+        let s = SettingsCenter.shared.schema
         let shelf = switching(title: "", keyPath: \.desktopShelfEnabled)
         let shelfShowAll = switching(title: "", keyPath: \.desktopShelfShowAll)
         let shelfLayout = popup(
             options: ShelfLayoutOption.allCases.map { ($0.title, true) },
-            selectedIndex: ShelfLayoutOption.allCases.firstIndex(of: SettingsCenter.shared.schema.desktopShelfLayout) ?? 0,
+            selectedIndex: ShelfLayoutOption.allCases.firstIndex(of: s.desktopShelfLayout) ?? 0,
             action: #selector(shelfLayoutChanged(_:))
         )
         let shelfLabels = switching(title: "", keyPath: \.desktopShelfLabels)
-        let motion = switching(title: "", keyPath: \.desktopMotionEnabled)
-        let motionIntensity = popup(
-            options: MotionIntensity.allCases.map { ($0.title, true) },
-            selectedIndex: MotionIntensity.allCases.firstIndex(of: SettingsCenter.shared.schema.desktopMotionIntensity) ?? 1,
-            action: #selector(motionIntensityChanged(_:))
+        let danceLabels = switching(title: "", keyPath: \.desktopDanceLabels)   // §9.19 跳舞/游戏独立开关（默认关）
+        // 桌面呈现（§9.7 对齐 Windows 文案）：静态排列 / 跳舞 / 游戏
+        let presentation = popup(
+            options: [("静态排列", true), ("跳舞", true), ("游戏", true)],
+            selectedIndex: ["layout", "dance", "game"].firstIndex(of: s.desktopPresentation) ?? 0,
+            action: #selector(presentationChanged(_:))
         )
-        pinStack([
-            formRow(title: "收拢时保留桌面显示", subtitle: "开 = 收拢时保留的条目显示在桌面层；关 = 桌面层整体禁用", control: shelf),
+        let danceMode = popup(
+            options: [("列队", true), ("人浪", true), ("机械舞", true), ("闪身步", true)],
+            selectedIndex: DanceModes.knownKeys.firstIndex(of: s.desktopDanceMode) ?? 0,
+            action: #selector(danceModeChanged(_:))
+        )
+        // §9.6：贪吃蛇操作方式（仅游戏呈现时显示；文案对齐 Windows Snake.PlayAI=自由演示）
+        let snakePlay = popup(
+            options: [("自由演示", true), ("自己玩", true)],
+            selectedIndex: s.desktopSnakePlay == "human" ? 1 : 0,
+            action: #selector(snakePlayChanged(_:))
+        )
+        // §9.5：滑杆右侧数值标签——只看进度条读不出当前值（0=全部 特殊态更无法识别）
+        func danceSlider(_ value: Double, _ min: Double, _ max: Double, _ action: Selector, key: String, integer: Bool = false) -> NSView {
+            let sl = NSSlider(value: value, minValue: min, maxValue: max, target: self, action: action)
+            sl.widthAnchor.constraint(equalToConstant: 180).isActive = true
+            let label = NSTextField(labelWithString: Self.danceSliderText(value, integer: integer))
+            label.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+            label.textColor = .secondaryLabelColor
+            danceSliderLabels[key] = label
+            let stack = NSStackView(views: [sl, label])
+            stack.orientation = .horizontal
+            stack.spacing = 6
+            return stack
+        }
+        let amplitude = danceSlider(s.desktopDanceAmplitude, 0.5, 2.0, #selector(danceAmplitudeChanged(_:)), key: "amplitude")
+        let speed = danceSlider(s.desktopDanceSpeed, 0.5, 2.0, #selector(danceSpeedChanged(_:)), key: "speed")
+        let danceIconSize = danceSlider(s.desktopDanceIconSize, 0.5, 2.0, #selector(danceIconSizeChanged(_:)), key: "iconSize")
+        let danceIconCount = danceSlider(Double(s.desktopDanceIconCount), 0, 96, #selector(danceIconCountChanged(_:)), key: "iconCount", integer: true)
+        let pause = NSButton(title: DanceSession.paused ? "继续舞步" : "暂停舞步", target: self, action: #selector(dancePauseClicked(_:)))
+        pause.bezelStyle = .rounded
+        let restore = NSButton(title: "还原", target: self, action: #selector(danceRestoreClicked(_:)))
+        restore.bezelStyle = .rounded
+        let danceControls = NSStackView(views: [pause, restore])
+        danceControls.orientation = .horizontal
+        danceControls.spacing = 8
+        // §9.7：级联行（行+前方分隔线成对引用，随呈现切换可见性，对齐 Windows UpdateCascade）
+        func cascadeRow(_ key: String, _ title: String, _ control: NSView) -> [NSView] {
+            let sep = separator()
+            let row = formRow(title: title, control: control)
+            cascadeRows[key] = (sep: sep, row: row)
+            return [sep, row]
+        }
+        var rows: [NSView] = [
+            formRow(title: "收拢时显示钉选条目", control: shelf),
             separator(),
-            formRow(title: "显示全部应用与文件", subtitle: "开 = 桌面层显示全部，免逐个勾选；关 = 按启动台右键勾选的清单显示", control: shelfShowAll),
+            formRow(title: "静态排列显示名称", control: shelfLabels),
             separator(),
-            formRow(title: "排列", subtitle: "默认实时跟随启动台的排列模式", control: shelfLayout),
+            formRow(title: "跳舞/游戏显示名称", control: danceLabels),   // §9.19 分离双开关
             separator(),
-            formRow(title: "显示名称", subtitle: "图标下方显示名称标签（几何排列自动忽略）", control: shelfLabels),
+            formRow(title: "显示全部应用与文件", control: shelfShowAll),
             separator(),
-            formRow(title: "桌面动效", subtitle: "呼吸漂浮 · 鼠标扰动 · 双击飞出；空闲或被遮挡时自动暂停省电", control: motion),
-            separator(),
-            formRow(title: "动效强度", subtitle: "仅在桌面动效开启时生效", control: motionIntensity),
-        ], into: container)
+            formRow(title: "桌面呈现", control: presentation),
+        ]
+        rows += cascadeRow("layout", "桌面排列", shelfLayout)
+        rows += cascadeRow("danceMode", "舞动作", danceMode)
+        rows += cascadeRow("snakePlay", "操作方式", snakePlay)
+        rows += cascadeRow("iconSize", "图标大小", danceIconSize)
+        rows += cascadeRow("iconCount", "图标个数", danceIconCount)
+        rows += cascadeRow("amplitude", "幅度", amplitude)
+        rows += cascadeRow("speed", "速度", speed)
+        rows += cascadeRow("controls", "", danceControls)
+        pinStack(rows, into: container)
+        updateCascadeRows(presentation: s.desktopPresentation)
         return container
     }
 
@@ -624,9 +969,82 @@ final class SettingsWindowController: NSWindowController {
         SettingsCenter.shared.update { $0.interfaceLanguage = lang }
     }
 
-    @objc private func motionIntensityChanged(_ sender: NSPopUpButton) {
-        let v = MotionIntensity.allCases[sender.indexOfSelectedItem]
-        SettingsCenter.shared.update { $0.desktopMotionIntensity = v }
+    @objc private func presentationChanged(_ sender: NSPopUpButton) {
+        let values = ["layout", "dance", "game"]
+        let value = values[sender.indexOfSelectedItem]
+        SettingsCenter.shared.update { $0.desktopPresentation = value }
+        updateCascadeRows(presentation: value)
+    }
+
+    @objc private func snakePlayChanged(_ sender: NSPopUpButton) {
+        SettingsCenter.shared.update { $0.desktopSnakePlay = sender.indexOfSelectedItem == 1 ? "human" : "ai" }
+    }
+
+    /// §9.7：级联对齐 Windows UpdateCascade——
+    /// 静态排列 = 只显示排列；跳舞 = 舞动作/幅度/速度/图标大小/个数/控制；
+    /// 游戏 = 操作方式/速度/图标大小/个数/控制（隐藏舞动作与幅度）
+    private func updateCascadeRows(presentation: String) {
+        let isDance = presentation == "dance"
+        let danceLike = isDance || presentation == "game"
+        func setRow(_ key: String, _ visible: Bool) {
+            guard let pair = cascadeRows[key] else { return }
+            pair.sep.isHidden = !visible
+            pair.row.isHidden = !visible
+        }
+        setRow("layout", !danceLike)
+        setRow("danceMode", isDance)
+        setRow("snakePlay", presentation == "game")
+        setRow("iconSize", danceLike)
+        setRow("iconCount", danceLike)
+        setRow("amplitude", isDance)
+        setRow("speed", danceLike)
+        setRow("controls", danceLike)
+    }
+
+    @objc private func danceModeChanged(_ sender: NSPopUpButton) {
+        let key = DanceModes.knownKeys[sender.indexOfSelectedItem]
+        SettingsCenter.shared.update { $0.desktopDanceMode = key }
+    }
+
+    @objc private func danceAmplitudeChanged(_ sender: NSSlider) {
+        SettingsCenter.shared.update { $0.desktopDanceAmplitude = sender.doubleValue }
+        refreshDanceSliderLabel("amplitude", value: sender.doubleValue)
+    }
+
+    @objc private func danceSpeedChanged(_ sender: NSSlider) {
+        SettingsCenter.shared.update { $0.desktopDanceSpeed = sender.doubleValue }
+        refreshDanceSliderLabel("speed", value: sender.doubleValue)
+    }
+
+    @objc private func danceIconSizeChanged(_ sender: NSSlider) {
+        SettingsCenter.shared.update { $0.desktopDanceIconSize = sender.doubleValue }
+        refreshDanceSliderLabel("iconSize", value: sender.doubleValue)
+    }
+
+    @objc private func danceIconCountChanged(_ sender: NSSlider) {
+        SettingsCenter.shared.update { $0.desktopDanceIconCount = Int(sender.doubleValue) }
+        refreshDanceSliderLabel("iconCount", value: sender.doubleValue, integer: true)
+    }
+
+    /// §9.5：滑杆数值文案——个数 0 显示「全部」，整数项取整，其余一位小数
+    private static func danceSliderText(_ value: Double, integer: Bool = false) -> String {
+        if integer { return value < 1 ? "全部" : "\(Int(value.rounded()))" }
+        return String(format: "%.1f", value)
+    }
+
+    private func refreshDanceSliderLabel(_ key: String, value: Double, integer: Bool = false) {
+        danceSliderLabels[key]?.stringValue = Self.danceSliderText(value, integer: integer)
+    }
+
+    @objc private func dancePauseClicked(_ sender: NSButton) {
+        DanceSession.paused.toggle()
+        sender.title = DanceSession.paused ? "继续舞步" : "暂停舞步"
+        // 各屏引擎实时读取 paused（1s 遮挡轮询兜底），广播设置变更让引擎即时响应
+        NotificationCenter.default.post(name: SettingsCenter.changedNotification, object: nil)
+    }
+
+    @objc private func danceRestoreClicked(_ sender: NSButton) {
+        NotificationCenter.default.post(name: DanceSession.resetNotification, object: nil)
     }
 
     @objc private func shelfLayoutChanged(_ sender: NSPopUpButton) {
@@ -821,13 +1239,6 @@ final class SettingsWindowController: NSWindowController {
     @objc private func blurChanged(_ sender: NSPopUpButton) {
         let blur = BackgroundBlurOption.allCases[sender.indexOfSelectedItem]
         SettingsCenter.shared.update { $0.backgroundBlur = blur }
-    }
-
-    // MARK: 多屏（M4.6：页签删除，副屏显示并入通用页）
-
-    @objc private func multiScreenChanged(_ sender: NSPopUpButton) {
-        let mode = MultiScreenMode.allCases[sender.indexOfSelectedItem]
-        SettingsCenter.shared.update { $0.multiScreenMode = mode }
     }
 
     @objc private func settingsChanged() {

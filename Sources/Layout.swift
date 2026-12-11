@@ -44,10 +44,11 @@ struct LayoutMetrics {
     var showLabels: Bool?
 
     static let launcher = LayoutMetrics(iconSize: nil)
-    /// 桌面层度量：图标档位跟随启动台设置（视觉一致，用户实测反馈），单屏不翻页
-    /// 桌面层度量（M4.3 起与启动台完全同款：翻页开启、图标全尺寸、名称默认显示——用户决策"交互与视觉对齐"）
-    static func desktop(labels: Bool) -> LayoutMetrics {
-        LayoutMetrics(iconSize: nil, pagingEnabled: true, showLabels: labels)
+    /// 桌面层度量（M4.3 起与启动台完全同款：翻页开启、图标全尺寸、名称默认显示——用户决策"交互与视觉对齐"）。
+    /// 跳舞呈现传 paging: false（tech-design §9.4）：单页容纳全部条目、圆点自动消失，
+    /// 对齐 Windows 独立 DanceStage 宿主语义（跳舞不经过网格分页）。
+    static func desktop(labels: Bool, paging: Bool = true) -> LayoutMetrics {
+        LayoutMetrics(iconSize: nil, pagingEnabled: paging, showLabels: labels)
     }
 }
 
@@ -68,6 +69,7 @@ final class GridView: NSView, LauncherLayout {
     private(set) var pageIndex = 0
     private var selectedIndex: Int?
     private var scrollAccum: CGFloat = 0
+    private var lastPageFlipAt: TimeInterval = 0   // §9.17 翻页冷却（防连击叠翻）
     private var dotsContainer: NSView?
     private var dotViews: [DotView] = []
 
@@ -116,7 +118,9 @@ final class GridView: NSView, LauncherLayout {
     }
 
     var itemCount: Int { entries.count }
-    var visibleCells: [NSView] { cells.filter { !$0.isHidden } }
+    /// 当前可见 cell：只滤分页隐藏，不过滤 §9.11 引擎持有隐藏——
+    /// 引擎必须持续对持有格写帧才能解除隐藏，若在此滤掉会死锁（格子永不见）。
+    var visibleCells: [NSView] { cells.filter { !$0.pagingHidden } }
 
     // MARK: 分页几何（tech-design §8.7：尺寸从注入度量推导；桌面语境单屏收缩排满）
 
@@ -186,10 +190,35 @@ final class GridView: NSView, LauncherLayout {
 
     // MARK: 数据与布局
 
+    /// §9.11：桌面跳舞分支置 true——新增格子先隐藏（isHidden），等引擎首拍写姿势显形；
+    /// 否则重建窗口期（拖滑杆/切呈现时主线程忙、引擎拍被挤压）新格子以网格 home 肉眼可见。
+    /// 静态呈现/启动台默认 false，格子直接可见。
+    var deferCellShow = false
+
     func update(entries newEntries: [Entry]) {
         entries = newEntries
-        cells.forEach { $0.removeFromSuperview() }
-        cells = entries.map { GridCell(entry: $0) }
+        // §9.5：按 hiddenKey 差量复用格子——原全量重建会让跳舞态所有格子的
+        // layer transform 随视图销毁而丢失，重建瞬间图标全部闪回网格 home
+        // （用户反馈：拖「图标个数」滑杆时人形散成网格排列）。复用格子的
+        // transform 得以保留，只有新增格子等引擎下一拍落位。
+        var pool: [String: GridCell] = [:]
+        pool.reserveCapacity(cells.count)
+        for c in cells { pool[c.entry.hiddenKey] = c }
+        var newCells: [GridCell] = []
+        newCells.reserveCapacity(entries.count)
+        for e in entries {
+            if let c = pool.removeValue(forKey: e.hiddenKey) {
+                c.entry = e
+                c.refreshContent()
+                newCells.append(c)
+            } else {
+                let c = GridCell(entry: e)
+                if deferCellShow { c.isHidden = true; c.engineHoldShow = true }   // §9.11 首拍显形
+                newCells.append(c)
+            }
+        }
+        for (_, c) in pool { c.removeFromSuperview() }
+        cells = newCells
         cells.forEach { $0.cellContext = context; addSubview($0) }
         pageIndex = min(pageIndex, pageCount - 1)
         // 桌面语境不自动选中首格（桌面常驻，白晕常亮很突兀）；单击时再选中（M4.3 对齐启动台交互）
@@ -219,7 +248,8 @@ final class GridView: NSView, LauncherLayout {
             let y = g.startY + CGFloat(inPage / g.cols) * (g.cellH + g.gapY)
             cell.frame = NSRect(x: x, y: y, width: g.cellW, height: g.cellH)
             cell.applyMetrics(cellWidth: g.cellW, cellHeight: g.cellH, iconSize: g.icon)
-            cell.isHidden = metrics.pagingEnabled ? (page != pageIndex) : false
+            cell.pagingHidden = metrics.pagingEnabled && (page != pageIndex)
+            cell.isHidden = cell.pagingHidden || cell.engineHoldShow
             // 桌面层名称标签开关（desktopShelfLabels，默认关）
             cell.setLabel(hidden: context == .desktop && metrics.showLabels != true)
         }
@@ -290,8 +320,10 @@ final class GridView: NSView, LauncherLayout {
     override func scrollWheel(with event: NSEvent) {
         // 稳定性（M3 反馈）：①触控板松手后的惯性阶段（momentum）不翻页，否则一次轻扫连翻多页；
         // ②停顿 >0.25s 视为新手势，累积清零，避免上个手势的残留累积造成误翻
+        // §9.17（方案 C）：翻页后 0.15s 冷却 + 累积清零——普通鼠标快滚不再连击叠翻
         guard event.momentumPhase.isEmpty else { return }
         let now = CACurrentMediaTime()
+        if now - lastPageFlipAt < 0.15 { scrollAccum = 0; return }
         if now - lastScrollAt > 0.25 { scrollAccum = 0 }
         lastScrollAt = now
         let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
@@ -300,9 +332,11 @@ final class GridView: NSView, LauncherLayout {
         scrollAccum += delta
         if scrollAccum < -threshold {
             scrollAccum = 0
+            lastPageFlipAt = now
             setPage(pageIndex + 1, direction: 1)
         } else if scrollAccum > threshold {
             scrollAccum = 0
+            lastPageFlipAt = now
             setPage(pageIndex - 1, direction: -1)
         }
     }
@@ -644,10 +678,16 @@ final class DotView: NSView {
 /// 单个条目格子：图标在上、名称在图标正下方（flipped 坐标）。
 /// 三种布局共享；视觉尺寸由 applyMetrics 按布局需要调整（tech-design §8.1）。
 /// 左键按下/拖动/松手由所属布局统一处理；右键菜单在这里。
-final class GridCell: NSView {
+/// §9.7：跳舞/游戏姿势旋转轴心 = 图标视觉中心。格子内图标垂直偏上（上留 10px、
+/// 下留标签区），绕格子中心旋转会让图标视觉甩出（蛇头 rot=90° 偏 ~34px）。
+protocol DanceCellProtocol: NSView {
+    /// 图标视觉中心（格子局部坐标）
+    var danceIconCenter: CGPoint { get }
+}
 
-    let entry: Entry
-    private let iconView = NSImageView()
+final class GridCell: NSView, DanceCellProtocol {
+    var entry: Entry
+    let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
     // 视觉状态：选中/拖拽都用图标放大表达（M3 反馈：白底背景太丑，改放大图标）
     private var selected = false
@@ -655,6 +695,42 @@ final class GridCell: NSView {
     private var metrics = (cellWidth: GridView.Const.cellWidth, iconSize: GridView.Const.iconSize)
     /// 所属语境（M4）：桌面层格子右键走钉选菜单，不走启动台隐藏
     var cellContext: LayoutContext = .launcher
+
+    // MARK: §9.12 舞姿承载层（纯 CALayer）
+    // 根因：引擎把舞姿仿射写进 view 自带 layer，AppKit 每个 display 周期
+    // （_updateLayerGeometryFromView）都会把 view 自带 layer 的 transform 重置为
+    // identity——拖滑杆/增删格子触发密集 display 周期时舞姿被系统性抹掉（网格闪现）。
+    // 纯 CALayer 子层（无宿主 view）AppKit 不管（阴影层同款先例），舞姿写这里。
+    // §9.16：惰性创建——启动台每次呼出全量重建 ~190 格，isGeometryFlipped 等
+    // 子层配置实测吃掉呼出路径大头（sample 86/124）；而启动台格子永不跳舞，
+    // 只有桌面跳舞/游戏态首次 enterDancePose 时才创建，呼出零舞姿层成本。
+    private lazy var poseLayer: CALayer = {
+        let l = CALayer()
+        l.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        l.isGeometryFlipped = true   // flipped 格子内子层内容方向对齐
+        l.zPosition = 100            // 垫在 iconView/label 之上
+        l.isHidden = true
+        layer?.addSublayer(l)
+        return l
+    }()
+    /// §9.15 舞姿态名称标签层（poseLayer 子层）：随 R·S 变换整体移动/旋转/缩放——
+    /// 语义等价 Windows 整格栅格化（图标+名称一块动，对齐 DanceStage CacheMode 行为）。
+    /// 可见性由 labelPreferredHidden（「显示名称标签」布局意愿）驱动；位图按需栅格化。
+    private lazy var poseLabelLayer: CALayer = {
+        let l = CALayer()
+        l.isHidden = true
+        l.shadowColor = NSColor.black.cgColor
+        l.shadowOpacity = 0.55   // 与 NSView label 同款轻投影（亮壁纸可读性）
+        l.shadowRadius = 2
+        l.shadowOffset = NSSize(width: 0, height: -1)
+        poseLayer.addSublayer(l)
+        return l
+    }()
+    private var poseLabelDirty = true
+    /// 舞姿层当前 contents 对应的图标（避免逐帧重栅格化）
+    private var poseContentIcon: NSImage?
+    /// 舞姿态：poseLayer 显示 / iconView 隐藏（静态排列相反）
+    private var dancePoseActive = false
 
     init(entry: Entry) {
         self.entry = entry
@@ -665,6 +741,7 @@ final class GridCell: NSView {
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.image = entry.icon
         addSubview(iconView)
+        layer?.masksToBounds = false   // §9.12：图标飞离格子框，禁止裁剪（cornerRadius 隐含裁剪会剪掉舞姿）
 
         label.stringValue = entry.name
         label.font = .systemFont(ofSize: 13)
@@ -691,6 +768,25 @@ final class GridCell: NSView {
     /// 按布局给出的视觉尺寸重排内部子视图（不同排列模式的格子大小不同）
     private var lastMetrics: (w: CGFloat, h: CGFloat, icon: CGFloat)?
 
+    /// 复用刷新（§9.5 差量更新）：hiddenKey 相同但 Entry 可能已重载（图标/名称），同步内容
+    func refreshContent() {
+        iconView.image = entry.icon
+        if label.stringValue != entry.name { poseLabelDirty = true }   // §9.15：文本变了重栅格化
+        label.stringValue = entry.name
+        if dancePoseActive { syncPoseContent() }
+    }
+
+    /// §9.11：引擎持有显形权——重建窗口期格子保持隐藏，writePoses/applyHome 首帧解除。
+    /// 没有它 layoutCells 会在跳舞分支（paging=false）把 isHidden 强写回 false，冲掉隐藏。
+    var engineHoldShow = false
+    /// 分页隐藏态（layoutCells 维护）：visibleCells 只滤这一项
+    var pagingHidden = false
+
+    /// §9.7：图标视觉中心（格子局部坐标）——旋转轴心
+    var danceIconCenter: CGPoint {
+        CGPoint(x: iconView.frame.midX, y: iconView.frame.midY)
+    }
+
     func applyMetrics(cellWidth: CGFloat, cellHeight: CGFloat, iconSize: CGFloat) {
         // 尺寸几乎没变时只落地 frame.size，跳过子视图重排（星球/蜂窝逐帧动画的热点路径）
         if let m = lastMetrics,
@@ -706,6 +802,149 @@ final class GridCell: NSView {
             x: 0, y: 10 + iconSize + 6,
             width: cellWidth, height: 44
         )
+        poseLabelDirty = true   // §9.15：格子尺寸变了 → 标签 frame/宽度（截断）都变，重栅格化
+        if dancePoseActive { syncPoseContent() }   // 图标尺寸变了 → 舞姿层几何/位图同步
+    }
+
+    // MARK: §9.12 舞姿层 API（DanceEngine 驱动）
+
+    /// 舞姿承载层（引擎写 position/affineTransform；AppKit 不重置纯子层仿射）
+    var dancePoseLayer: CALayer { poseLayer }
+
+    /// §9.15 诊断/自检：舞姿标签层（跟随图标）
+    var dancePoseLabelLayer: CALayer { poseLabelLayer }
+
+    /// 进入舞姿态：poseLayer 接管图标视觉，iconView 隐藏（幂等）
+    func enterDancePose() {
+        // §9.13：NSView label 每帧强制隐藏（home 位不裸露）——layoutCells 复用刷新会重调
+        // setLabel(hidden: false) 把标签重新点亮（拖滑杆触发 refresh 的泄漏路），不能幂等早退豁免；
+        // §9.15：舞姿态名称由 poseLabelLayer 承载（跟随图标移动），开关关时同步隐藏
+        label.isHidden = true
+        if dancePoseActive { return }
+        dancePoseActive = true
+        syncPoseContent()
+        poseLayer.isHidden = false
+        iconView.isHidden = true
+    }
+
+    /// 退出舞姿态：恢复 iconView 常规显示，舞姿层复位隐藏（幂等）。
+    /// §9.16：非舞姿态直接返回（未入过舞姿的格子舞姿层尚未创建，不触发惰性建层）
+    func exitDancePose() {
+        guard dancePoseActive else { return }
+        dancePoseActive = false
+        poseLayer.isHidden = true
+        poseLabelLayer.isHidden = true
+        poseLabelLayer.setAffineTransform(.identity)   // §9.17：逆变换复位
+        poseLayer.setAffineTransform(.identity)
+        iconView.isHidden = false
+        label.isHidden = labelPreferredHidden   // §9.13：按布局意愿恢复（布局关标签时不误显）
+    }
+
+    /// 位图与几何同步：contents = 图标位图，bounds/position 对齐 iconView
+    private func syncPoseContent() {
+        let icon = iconView.image
+        if iconView.frame.size.width > 0 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            poseLayer.bounds = NSRect(origin: .zero, size: iconView.frame.size)
+            poseLayer.position = danceIconCenter
+            CATransaction.commit()
+        }
+        if icon !== poseContentIcon || poseLayer.contents == nil {
+            poseContentIcon = icon
+            poseLayer.contents = icon.flatMap {
+                $0.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            }
+            poseLayer.contentsGravity = .resize
+            poseLayer.contentsScale = window?.backingScaleFactor ?? 2
+        }
+        syncPoseLabel()
+    }
+
+    /// §9.15：舞姿态标签同步——§9.17 重构（方案 A，用户定案）：
+    /// ①位置：图标下方（poseLayer 翻转空间实测 +y=上，负 y 才在下方），水平居中；
+    /// ②胶囊底板：黑 55% 圆角底 + 白字（macOS 桌面标签同款），尺寸按文本实量；
+    /// ③恒水平：锚点 (0.5,0.5)，writePoses 每帧写 pose 仿射的逆矩阵——
+    ///   线性部分 R·S·S⁻¹R⁻¹=I，文字不随图标旋转/缩放，标签中心仍刚体跟随图标。
+    private func syncPoseLabel() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard !labelPreferredHidden else {
+            poseLabelLayer.isHidden = true
+            return
+        }
+        let iconW = iconView.frame.width
+        guard iconW > 0 else {
+            poseLabelLayer.isHidden = true
+            return
+        }
+        if poseLabelDirty || poseLabelLayer.contents == nil {
+            let scale = window?.backingScaleFactor ?? 2
+            var attr = label.attributedStringValue
+            if attr.length > 0, let m = attr.mutableCopy() as? NSMutableAttributedString {
+                let para = NSMutableParagraphStyle()
+                para.alignment = .center
+                m.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: m.length))
+                attr = m
+            }
+            // §9.19 L1（用户定案）：长名截断加「…」——文本实量宽 >120pt 时逐字缩短，
+            // 胶囊统一收窄 ≤140pt（Finder 桌面标签同款语义），超长名不再横向拉爆
+            let maxTextW: CGFloat = 120
+            let fullW = attr.size().width
+            if fullW > maxTextW, attr.length > 1 {
+                var keep = attr.length - 1
+                while keep > 0 {
+                    let sub = attr.attributedSubstring(from: NSRange(location: 0, length: keep)).string + "…"
+                    let trial = NSMutableAttributedString(string: sub, attributes: [
+                        .font: label.font ?? NSFont.systemFont(ofSize: 13),
+                        .foregroundColor: label.textColor ?? NSColor.white,
+                    ])
+                    if trial.size().width <= maxTextW || keep == 1 {
+                        let para2 = NSMutableParagraphStyle()
+                        para2.alignment = .center
+                        trial.addAttribute(.paragraphStyle, value: para2, range: NSRange(location: 0, length: trial.length))
+                        attr = trial
+                        break
+                    }
+                    keep -= 1
+                }
+            }
+            let ts = attr.size()
+            let capW = min(max(ts.width + 20, 44), iconW + 90)
+            let capH = min(max(ts.height + 10, 22), 44)
+            let pw = max(1, Int(capW * scale)), ph = max(1, Int(capH * scale))
+            if let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: pw, pixelsHigh: ph,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ) {
+                rep.size = NSSize(width: capW, height: capH)
+                NSGraphicsContext.saveGraphicsState()
+                if let gctx = NSGraphicsContext(bitmapImageRep: rep) {
+                    NSGraphicsContext.current = gctx
+                    // 胶囊底板（浅壁纸上白字可读性的关键）
+                    NSColor(white: 0, alpha: 0.55).setFill()
+                    NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: capW, height: capH),
+                                 xRadius: 10, yRadius: 10).fill()
+                    let tr = NSRect(x: (capW - ts.width) / 2, y: (capH - ts.height) / 2,
+                                    width: ts.width, height: ts.height)
+                    attr.draw(with: tr, options: [.usesLineFragmentOrigin])
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                poseLabelLayer.contents = rep.cgImage
+                poseLabelLayer.contentsGravity = .resize
+                poseLabelLayer.contentsScale = scale
+                poseLabelDirty = false
+            }
+            // 位置：图标下方 4pt，水平居中（锚点居中便于逆变换绕标签中心）
+            poseLabelLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            poseLabelLayer.frame = NSRect(
+                x: (iconW - capW) / 2,
+                y: -(4 + capH),
+                width: capW, height: capH)
+        }
+        poseLabelLayer.isHidden = false
     }
 
     /// 选中/拖拽视觉：图标放大 + 白色柔光晕，无底色（M3 反馈后改为放大效果）
@@ -716,6 +955,7 @@ final class GridCell: NSView {
             x: (metrics.cellWidth - size) / 2,
             y: 10 + (metrics.iconSize - size) / 2, width: size, height: size
         )
+        if dancePoseActive { syncPoseContent() }
         layer?.backgroundColor = NSColor.clear.cgColor
         // 选中态光晕：图标轮廓外一圈白色柔光（阴影画在图标图层上，不遮挡内容）
         iconView.wantsLayer = true
@@ -724,12 +964,22 @@ final class GridCell: NSView {
         iconView.layer?.shadowRadius = selected ? 14 : 0
         iconView.layer?.shadowOffset = .zero
         // 选中态标签加粗，远看也能分辨焦点在哪
+        if label.font != (selected ? NSFont.boldSystemFont(ofSize: 13) : NSFont.systemFont(ofSize: 13)) {
+            poseLabelDirty = true   // §9.15：粗体切换 → 标签位图重栅格化
+        }
         label.font = selected ? .boldSystemFont(ofSize: 13) : .systemFont(ofSize: 13)
     }
 
     /// Honeycomb 外环太小放不下标签（tech-design §8.1）
+    private var labelPreferredHidden = false
+
     func setLabel(hidden: Bool) {
-        label.isHidden = hidden
+        labelPreferredHidden = hidden   // §9.13：记录布局意愿，舞姿态退出时按此恢复
+        label.isHidden = hidden || dancePoseActive   // §9.13：舞姿态 NSView label 维持隐藏（home 位不裸露）
+        // §9.15：舞姿态标签由 poseLabelLayer 承载（跟随图标）——布局意愿即时生效
+        if dancePoseActive {
+            if hidden { poseLabelLayer.isHidden = true } else { syncPoseLabel() }
+        }
     }
 
     func setSelected(_ selected: Bool) {
@@ -852,6 +1102,27 @@ final class HoneycombView: NSView, LauncherLayout {
     var itemCount: Int { entries.count }
     var visibleCells: [NSView] { cells }
 
+    private var auditCount = 0
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let t0 = layer?.affineTransform() ?? .identity
+        let nonID = !t0.isIdentity
+        super.setFrameOrigin(newOrigin)
+        if nonID, CommandLine.arguments.contains("--home-audit"), auditCount < 3 {
+            auditCount += 1
+            let t1 = layer?.affineTransform() ?? .identity
+            print("[home-audit] setFrameOrigin: before-nonidentity=\(nonID) after-identity=\(t1.isIdentity)")
+        }
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        let t0 = layer?.affineTransform() ?? .identity
+        let nonID = !t0.isIdentity
+        super.setFrameSize(newSize)
+        if nonID, CommandLine.arguments.contains("--home-audit"), auditCount < 3 {
+            auditCount += 1
+            let t1 = layer?.affineTransform() ?? .identity
+            print("[home-audit] setFrameSize: before-nonidentity=\(nonID) after-identity=\(t1.isIdentity)")
+        }
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
@@ -1088,6 +1359,27 @@ final class RingView: NSView, LauncherLayout {
 
     override var isFlipped: Bool { true }
 
+    private var auditCount = 0
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let t0 = layer?.affineTransform() ?? .identity
+        let nonID = !t0.isIdentity
+        super.setFrameOrigin(newOrigin)
+        if nonID, CommandLine.arguments.contains("--home-audit"), auditCount < 3 {
+            auditCount += 1
+            let t1 = layer?.affineTransform() ?? .identity
+            print("[home-audit] setFrameOrigin: before-nonidentity=\(nonID) after-identity=\(t1.isIdentity)")
+        }
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        let t0 = layer?.affineTransform() ?? .identity
+        let nonID = !t0.isIdentity
+        super.setFrameSize(newSize)
+        if nonID, CommandLine.arguments.contains("--home-audit"), auditCount < 3 {
+            auditCount += 1
+            let t1 = layer?.affineTransform() ?? .identity
+            print("[home-audit] setFrameSize: before-nonidentity=\(nonID) after-identity=\(t1.isIdentity)")
+        }
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
@@ -1206,6 +1498,27 @@ final class ShelfView: NSView, LauncherLayout {
     var itemCount: Int { entries.count }
     var visibleCells: [NSView] { cells }
 
+    private var auditCount = 0
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let t0 = layer?.affineTransform() ?? .identity
+        let nonID = !t0.isIdentity
+        super.setFrameOrigin(newOrigin)
+        if nonID, CommandLine.arguments.contains("--home-audit"), auditCount < 3 {
+            auditCount += 1
+            let t1 = layer?.affineTransform() ?? .identity
+            print("[home-audit] setFrameOrigin: before-nonidentity=\(nonID) after-identity=\(t1.isIdentity)")
+        }
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        let t0 = layer?.affineTransform() ?? .identity
+        let nonID = !t0.isIdentity
+        super.setFrameSize(newSize)
+        if nonID, CommandLine.arguments.contains("--home-audit"), auditCount < 3 {
+            auditCount += 1
+            let t1 = layer?.affineTransform() ?? .identity
+            print("[home-audit] setFrameSize: before-nonidentity=\(nonID) after-identity=\(t1.isIdentity)")
+        }
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
@@ -1352,6 +1665,27 @@ final class SphereView: NSView, LauncherLayout {
     var itemCount: Int { entries.count }
     var visibleCells: [NSView] { cells }
 
+    private var auditCount = 0
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let t0 = layer?.affineTransform() ?? .identity
+        let nonID = !t0.isIdentity
+        super.setFrameOrigin(newOrigin)
+        if nonID, CommandLine.arguments.contains("--home-audit"), auditCount < 3 {
+            auditCount += 1
+            let t1 = layer?.affineTransform() ?? .identity
+            print("[home-audit] setFrameOrigin: before-nonidentity=\(nonID) after-identity=\(t1.isIdentity)")
+        }
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        let t0 = layer?.affineTransform() ?? .identity
+        let nonID = !t0.isIdentity
+        super.setFrameSize(newSize)
+        if nonID, CommandLine.arguments.contains("--home-audit"), auditCount < 3 {
+            auditCount += 1
+            let t1 = layer?.affineTransform() ?? .identity
+            print("[home-audit] setFrameSize: before-nonidentity=\(nonID) after-identity=\(t1.isIdentity)")
+        }
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
