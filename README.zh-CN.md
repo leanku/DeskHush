@@ -10,7 +10,7 @@
 - 🚪 **入口在程序坞** —— DeskHush 常驻程序坞，点一下就弹出启动台
 - ⌨️ **键盘优先** —— 中文 / 拼音 / 首字母模糊搜索，方向键移动、回车启动
 - 📄 **文件也进启动台** —— 桌面上的文件、图片和应用排在一起，QuickLook 缩略图
-- 💻 **Mac 和 Windows 双端**，MIT 开源
+- 💻 **Mac 和 Windows 双端**，采用 PolyForm Noncommercial 源码开放协议（禁止商用）
 
 > 灵感致敬 [DesktopDance](https://github.com/jiafufang63-cpu/DesktopDance)（它让桌面图标*跳舞*）。DeskHush 反其道而行：让桌面*安静下来*。独立原创项目，两者不共享任何代码。
 
@@ -53,6 +53,14 @@ dotnet build windows/DeskHush.csproj -c Release
 
 不联网、不收集数据、无账号。所有数据只存在你电脑本地。
 
+## 隐私
+
+不联网、不收集数据、无账号。所有数据只存在你电脑本地。详见 [PRIVACY.md](PRIVACY.md)。
+
+## 第三方组件声明
+
+双端均未打包任何第三方组件。详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
 ## 协议
 
-[MIT](LICENSE) · Leanku
+© 2026 Leanku。基于 [PolyForm Noncommercial 1.0.0](LICENSE) 授权：允许个人与非商业目的自由使用、修改和分享（须保留署名与协议声明）；**禁止任何形式的商业用途**（包括出售、收费分发或捆绑进付费产品/服务）。需要商业授权请在本仓库提 issue 联系作者。
