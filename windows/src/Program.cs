@@ -27,8 +27,25 @@ namespace DeskHush
                 return LiveTest.Run(args.Length >= 2 ? args[1] : "livetest-out");
 
             // 单实例：第二个实例不弹框，唤醒前台实例呼出/收起启动台（M6.6——
-            // 任务栏固定图标再点击/重复启动都走此路径，等价托盘左键）
-            using var mutex = new Mutex(true, MutexName, out bool first);
+            // 任务栏固定图标再点击/重复启动都走此路径，等价托盘左键）。
+            // §9.33：上实例被强杀时互斥锁进入 abandoned 态。构造时若抢所有权
+            // （initiallyOwned=true），内部 WaitOne 抛 AbandonedMutexException 且
+            // 异常发生在 CrashLog.Attach 之前——不接住就永远静默启动失败。
+            // 因此构造只创建不等待（false），所有权用显式 WaitOne(TimeSpan.Zero)
+            // 抢占；abandoned 抛异常时等待已完成、所有权落到本进程，视为首实例。
+            using var mutex = new Mutex(false, MutexName, out bool createdNew);
+            bool first = createdNew;
+            if (!first)
+            {
+                try
+                {
+                    first = mutex.WaitOne(TimeSpan.Zero);
+                }
+                catch (AbandonedMutexException)
+                {
+                    first = true;   // 上实例强杀遗留 abandoned 锁，所有权已归本进程
+                }
+            }
             if (!first)
             {
                 for (int i = 0; i < 20; i++)   // 首实例可能还没建好事件，100ms×20s 重试
