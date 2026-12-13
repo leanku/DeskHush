@@ -59,6 +59,8 @@ namespace DeskHush
             // Grid 顺序键重排（desktopShelfOrder：order 内的在前，其余按默认追加——
             // 启动台拖拽排序落地后接线，届时手动序优先于桌面真实序）
             var orderedKeys = DesktopStore.Applied(pinned.Select(e => e.Key).ToList());
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);   // §9.33：重复键会让 ordered 装进同一条目两次
+            orderedKeys = orderedKeys.Where(seenKeys.Add).ToList();
             var ordered = orderedKeys
                 .Select(k => pinned.FirstOrDefault(e => e.Key == k))
                 .Where(e => e != null)
@@ -71,7 +73,10 @@ namespace DeskHush
 
             // §9.30 排序优先级链：手动拖拽序 > 桌面真实顺序 > 索引默认序（不加配置项，对齐 Mac
             // applied(to:) 语义——order 内在前、其余按真实序追加；拖拽排序 P2 落地前 order 为空 = 恒等）
-            var byKey = ordered.ToDictionary(e => e.Key, e => e);
+            // §9.33 兜底：重复 key 保首个（ToDictionary 遇重复键会 ArgumentException 崩 UI——
+            // 索引侧已清洗，这里防御纵深，脏数据最多丢条目不崩进程）
+            var byKey = new Dictionary<string, IndexEntry>(StringComparer.Ordinal);
+            foreach (var e in ordered) byKey.TryAdd(e.Key, e);
             ordered = DesktopStore.Applied(ordered.Select(e => e.Key).ToList())
                 .Select(k => byKey.TryGetValue(k, out var e) ? e : null)
                 .Where(e => e != null)

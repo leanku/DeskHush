@@ -272,9 +272,9 @@ namespace DeskHush
                     if (ka != kb) return ka - kb;
                     return string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
                 });
-                current = entries;
-                SaveIndex(entries);
-                L($"index.json 已写入（{entries.Count} 条）");
+                current = Sanitize(entries);
+                SaveIndex(current);
+                L($"index.json 已写入（{current.Count} 条）");
                 if (Settings.Current.IndexSchema != SchemaVersion)
                 {
                     var s = Settings.Current;
@@ -334,13 +334,27 @@ namespace DeskHush
             return Path.Combine(IconDir, hash[..16] + "-" + IconPx + ".png");
         }
 
+        /// <summary>索引清洗（§9.33）：剔除空 key、按 key 去重（保首个）。坏缓存/异常数据
+        /// 不得流入呈现层——DesktopShelfHost.Refresh 的 byKey 字典遇重复键会 ArgumentException 崩 UI。</summary>
+        public static List<IndexEntry> Sanitize(List<IndexEntry> entries)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var list = new List<IndexEntry>(entries.Count);
+            foreach (var e in entries)
+            {
+                if (string.IsNullOrEmpty(e.Key) || !seen.Add(e.Key)) continue;
+                list.Add(e);
+            }
+            return list;
+        }
+
         /// <summary>索引读取（坏文件回落空表，不崩——对齐 Mac try? decode）。</summary>
         static List<IndexEntry> LoadIndex()
         {
             try
             {
                 if (!File.Exists(IndexPath)) return new List<IndexEntry>();
-                return JsonSerializer.Deserialize<List<IndexEntry>>(File.ReadAllText(IndexPath)) ?? new List<IndexEntry>();
+                return Sanitize(JsonSerializer.Deserialize<List<IndexEntry>>(File.ReadAllText(IndexPath)) ?? new List<IndexEntry>());
             }
             catch { return new List<IndexEntry>(); }
         }
