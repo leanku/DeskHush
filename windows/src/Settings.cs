@@ -29,6 +29,7 @@ namespace DeskHush
         public string DesktopShelfLayout { get; set; } = "follow"; // follow = 跟随启动台当前排列（仅 layout 呈现）
         public string DesktopDanceMode { get; set; } = "line";     // 舞动作（仅 dance 呈现；注册表解析回落 line）
         public string DesktopSnakePlay { get; set; } = "ai";       // 贪吃蛇操作方式（仅 game 呈现）：ai = AI 演示 / human = 自己玩
+        public string DesktopGameMode { get; set; } = "snake";     // 游戏选择（仅 game 呈现，§9.28）：snake / tetris
         /// <summary>跳舞暂停（冻结当前姿势）。会话级瞬时状态：不持久化（2026-12-10 修——
         /// 持久化会让换包/重启后一启动就冻结，用户误以为舞动作坏了）。</summary>
         [JsonIgnore]
@@ -38,6 +39,7 @@ namespace DeskHush
         public double DesktopDanceIconSize { get; set; } = 1.0;    // 跳舞图标大小倍率 0.5~1.5（§8.11）
         public int DesktopDanceIconCount { get; set; } = 0;        // 跳舞图标个数上限 0=全部（§8.11）
         public bool DesktopShelfLabels { get; set; } = true;
+        public bool DesktopDanceLabels { get; set; } = false;      // 跳舞/游戏名称标签（§9.28 对齐 Mac §9.19：默认关，动起来的标签是噪音）
         public bool DesktopShelfShowAll { get; set; } = false;
 
         // 启动台 · 内容
@@ -125,12 +127,14 @@ namespace DeskHush
                     DesktopShelfLayout = Str("desktopShelfLayout", defaults.DesktopShelfLayout),
                     DesktopDanceMode = Str("desktopDanceMode", defaults.DesktopDanceMode),
                     DesktopSnakePlay = Str("desktopSnakePlay", defaults.DesktopSnakePlay),
+                    DesktopGameMode = Str("desktopGameMode", defaults.DesktopGameMode),
                     // DesktopDancePaused 故意不读盘：会话级瞬时状态，重启永远从「继续」开始
                     DesktopDanceAmplitude = Dbl("desktopDanceAmplitude", defaults.DesktopDanceAmplitude),
                     DesktopDanceSpeed = Dbl("desktopDanceSpeed", defaults.DesktopDanceSpeed),
                     DesktopDanceIconSize = Dbl("desktopDanceIconSize", defaults.DesktopDanceIconSize),
                     DesktopDanceIconCount = Int("desktopDanceIconCount", defaults.DesktopDanceIconCount),
                     DesktopShelfLabels = Bool("desktopShelfLabels", defaults.DesktopShelfLabels),
+                    DesktopDanceLabels = Bool("desktopDanceLabels", defaults.DesktopDanceLabels),
                     DesktopShelfShowAll = Bool("desktopShelfShowAll", defaults.DesktopShelfShowAll),
                     DisplayMode = Str("displayMode", defaults.DisplayMode),
                     HideNoShortcutApps = Bool("hideNoShortcutApps", defaults.HideNoShortcutApps),

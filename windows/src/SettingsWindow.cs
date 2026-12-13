@@ -343,11 +343,11 @@ namespace DeskHush
             desktop.Children.Add(shelfLayoutRow);
 
             // 跳舞：舞动作下拉（注册表驱动，可扩展）——仅 dance 呈现时显示；
-            // snake 是游戏呈现专用模式，不外露（§8.20）
+            // snake/tetris 是游戏呈现专用模式，不外露（§8.20/§9.28）
             var danceMode = new ComboBox { MinWidth = 140 };
             foreach (var m in DanceModes.All)
             {
-                if (m.Key == "snake") continue;
+                if (m.Key == "snake" || m.Key == "tetris") continue;
                 danceMode.Items.Add(new ComboBoxItem { Content = Strings.T(m.TitleKey), Tag = m.Key });
             }
             var resolved = DanceModes.Resolve(s.DesktopDanceMode);
@@ -359,7 +359,20 @@ namespace DeskHush
             var danceModeRow = Field(Strings.T("Desktop.DanceMode"), danceMode);
             desktop.Children.Add(danceModeRow);
 
-            // 贪吃蛇操作方式（§8.21）：AI 演示 / 自己玩（方向键/WASD + 鼠标拖动）——仅 game 呈现时显示
+            // 游戏选择（§9.28 对齐 Mac 设置页）：贪吃蛇 / 俄罗斯方块——仅 game 呈现时显示
+            var gameMode = new ComboBox { MinWidth = 140 };
+            foreach (var (label, val) in new[]
+            {
+                (Strings.T("Game.Snake"), "snake"), (Strings.T("Game.Tetris"), "tetris"),
+            })
+                gameMode.Items.Add(new ComboBoxItem { Content = label, Tag = val });
+            gameMode.SelectedIndex = s.DesktopGameMode == "tetris" ? 1 : 0;
+            gameMode.SelectionChanged += (_, _) =>
+                Save(x => x.DesktopGameMode = (string)((ComboBoxItem)gameMode.SelectedItem).Tag!);
+            var gameModeRow = Field(Strings.T("Desktop.GameMode"), gameMode);
+            desktop.Children.Add(gameModeRow);
+
+            // 操作方式（§8.21/§9.25）：AI 演示 / 自己玩（tetris 的 ai 下键盘随时接管）——仅 game 呈现时显示
             var snakePlay = new ComboBox { MinWidth = 140 };
             foreach (var (label, val) in new[]
             {
@@ -381,7 +394,7 @@ namespace DeskHush
             var iconSizeWrap = Field(Strings.T("Dance.IconSize"), iconSizeRow);
             desktop.Children.Add(iconSizeWrap);
 
-            var iconCountRow = MakeDanceSlider(Math.Max(0, s.DesktopDanceIconCount), 0, 60, 1, v =>
+            var iconCountRow = MakeDanceSlider(Math.Max(0, s.DesktopDanceIconCount), 0, 96, 1, v =>
             {
                 int n = (int)Math.Round(v);
                 Save(x => x.DesktopDanceIconCount = n, debounceSave: true);
@@ -430,6 +443,12 @@ namespace DeskHush
                 Save(x => x.DesktopDancePaused = true);
                 DanceStage.RequestReset();
             };
+            // §9.28：跳舞/游戏名称标签独立开关（对齐 Mac §9.19 desktopDanceLabels，默认关）——
+            // 仅跳舞/游戏呈现可见（danceLike 级联）
+            var danceLabels = new CheckBox { Content = Strings.T("Dance.Labels"), IsChecked = s.DesktopDanceLabels, Margin = RowMargin };
+            danceLabels.Checked += (_, _) => Save(x => x.DesktopDanceLabels = true);
+            danceLabels.Unchecked += (_, _) => Save(x => x.DesktopDanceLabels = false);
+            desktop.Children.Add(danceLabels);
             var danceBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = RowMargin };
             danceBtnRow.Children.Add(pauseBtn);
             danceBtnRow.Children.Add(new Border { Width = 10 });
@@ -444,11 +463,13 @@ namespace DeskHush
                 bool isDance = tag == "dance", isGame = tag == "game", danceLike = isDance || isGame;
                 shelfLayoutRow.Visibility = danceLike ? Visibility.Collapsed : Visibility.Visible;
                 danceModeRow.Visibility = isDance ? Visibility.Visible : Visibility.Collapsed;
+                gameModeRow.Visibility = isGame ? Visibility.Visible : Visibility.Collapsed;
                 snakePlayRow.Visibility = isGame ? Visibility.Visible : Visibility.Collapsed;
                 ampRowWrap.Visibility = isDance ? Visibility.Visible : Visibility.Collapsed;
                 speedRowWrap.Visibility = danceLike ? Visibility.Visible : Visibility.Collapsed;
                 iconSizeWrap.Visibility = danceLike ? Visibility.Visible : Visibility.Collapsed;
                 iconCountWrap.Visibility = danceLike ? Visibility.Visible : Visibility.Collapsed;
+                danceLabels.Visibility = danceLike ? Visibility.Visible : Visibility.Collapsed;
                 danceBtnRow.Visibility = danceLike ? Visibility.Visible : Visibility.Collapsed;
             }
             presentation.SelectionChanged += (_, _) =>

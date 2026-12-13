@@ -21,6 +21,13 @@ namespace DeskHush
         TextBlock searchPlaceholder = null!;   // 搜索占位符（文本为空时显示）
         FrameworkElement organizing = null!;   // 索引中骨架屏占位（Entries 空且 IsBuilding，§8.27 方案 A）
         readonly ContentControl host = new();
+        /// <summary>§9.20 W1：压暗面纱（盖在模糊底图上、内容之下）——压暗滑杆只改这里的不透明度，
+        /// 不再触发全屏位图重合成（GPU 合成，零 CPU）。</summary>
+        readonly System.Windows.Controls.Border dimVeil = new()
+        {
+            Background = System.Windows.Media.Brushes.Black,
+            Opacity = 0,
+        };
         ILauncherLayout? layout;
         readonly List<IndexEntry> shown = new();
         Point? blankDown;   // 布局区空白处按下位置（null = 点在格子上，非空白点击）
@@ -100,7 +107,11 @@ namespace DeskHush
             DockPanel.SetDock(searchPill, Dock.Top);
             root.Children.Add(searchPill);
             root.Children.Add(fill);
-            Content = root;
+            // §9.20 W1：面纱垫在内容 Grid 之下、Window 背景之上（Grid 子元素顺序 = 绘制顺序）
+            var wrap = new System.Windows.Controls.Grid();
+            wrap.Children.Add(dimVeil);
+            wrap.Children.Add(root);
+            Content = wrap;
 
             search.TextChanged += (_, _) =>
             {
@@ -156,11 +167,13 @@ namespace DeskHush
             try
             {
                 var s = Settings.Current;
+                // §9.20 W1：Compose 只出模糊位图（压暗滑杆拖动=缓存命中零合成）；压暗画面纱
                 var curtain = Wallpaper.Compose(pxW, pxH, s.BlurRadius, s.BackgroundDim);
                 if (curtain.Bitmap != null)
                     Background = new ImageBrush(curtain.Bitmap) { Stretch = Stretch.Fill };
                 else
                     Background = new SolidColorBrush(curtain.Fallback);
+                dimVeil.Opacity = curtain.Dim;
             }
             catch { Background = SystemColors.WindowBrush; }
         }

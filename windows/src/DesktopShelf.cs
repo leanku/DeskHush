@@ -69,9 +69,23 @@ namespace DeskHush
             // 名称匹配重排（命中不上/读取失败 → 保持默认序）。排列与跳舞两种呈现共用。
             ordered = ApplyDesktopOrder(ordered);
 
-            bool labels = s.DesktopShelfLabels;
+            // §9.30 排序优先级链：手动拖拽序 > 桌面真实顺序 > 索引默认序（不加配置项，对齐 Mac
+            // applied(to:) 语义——order 内在前、其余按真实序追加；拖拽排序 P2 落地前 order 为空 = 恒等）
+            var byKey = ordered.ToDictionary(e => e.Key, e => e);
+            ordered = DesktopStore.Applied(ordered.Select(e => e.Key).ToList())
+                .Select(k => byKey.TryGetValue(k, out var e) ? e : null)
+                .Where(e => e != null)
+                .Select(e => e!)
+                .ToList();
+
+            // §9.28：标签分流对齐 Mac §9.19——静态用 DesktopShelfLabels（默认开），
+            // 跳舞/游戏用 DesktopDanceLabels（默认关：移动标签是噪音且破坏拼形轮廓）
+            bool isDanceLike = s.DesktopPresentation == "dance" || s.DesktopPresentation == "game";
+            bool labels = isDanceLike ? s.DesktopDanceLabels : s.DesktopShelfLabels;
             if (s.DesktopPresentation == "dance") BuildDance(ordered, labels);
-            else if (s.DesktopPresentation == "game") BuildDance(ordered, labels, "snake");   // §8.20：游戏 v1 = AI 贪吃蛇
+            else if (s.DesktopPresentation == "game")
+                // §8.20 游戏 v1 贪吃蛇 / §9.28 v2 俄罗斯方块：按 desktopGameMode 强制（对齐 Mac danceModeKey）
+                BuildDance(ordered, labels, s.DesktopGameMode == "tetris" ? "tetris" : "snake");
             else BuildLayout(ordered, labels);
         }
 

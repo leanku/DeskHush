@@ -9,39 +9,43 @@ using Microsoft.Win32;
 namespace DeskHush
 {
     /// <summary>
-    /// 壁纸底图（tech-design §10.2 预模糊红线）：不截屏，读壁纸文件按铺法重排 + 一次性高斯模糊 +
-    /// 压暗遮罩，合成单张快照位图。运行时只贴图，零实时模糊——与 Mac 版"壁纸预取完成才收拢"同时序约定。
+    /// 壁纸底图（tech-design §10.2 预模糊红线）：不截屏，读壁纸文件按铺法重排 + 一次性高斯模糊，
+    /// 出一张模糊快照位图；压暗由调用方以可视化树黑色面纱叠加（§9.20 W1，GPU 合成零 CPU）。
+    /// 运行时只贴图，零实时模糊——与 Mac 版"壁纸预取完成才收拢"同时序约定。
     /// 来源：DesktopDance Desktop.cs:634~764 的 Compose（真机验证过）。
     /// </summary>
     public static class Wallpaper
     {
-        /// <summary>合成结果。Wallpaper 为 null 表示没有壁纸文件（用纯色遮罩兜底）。</summary>
+        /// <summary>
+        /// 合成结果。Wallpaper 为 null 表示没有壁纸文件（用纯色遮罩兜底）。
+        /// §9.20 W1：Bitmap 只含模糊（压暗不再烘进位图）——压暗量经 Dim 交给调用方以
+        /// 可视化树面纱（GPU 合成）叠加，压暗滑杆拖动零 CPU 位图合成。
+        /// </summary>
         public sealed class Curtain
         {
-            public BitmapSource? Bitmap;      // 已含模糊与压暗，尺寸 = 目标屏物理像素
+            public BitmapSource? Bitmap;      // 仅模糊，尺寸 = 目标屏物理像素
+            public double Dim;                // 压暗透明度 0~0.4（调用方叠黑色面纱）
             public Color Fallback = Color.FromRgb(20, 20, 20);
             public string Note = "";
         }
 
-        // ---- §8.29 两级缓存：模糊层（贵，模糊 pass）与成品（便宜，压暗叠绘）分开缓存 ----
-        // RTB 是软件渲染：全屏位图 + BlurEffect 落 CPU；压暗滑杆拖动只重画成品层，不再全屏重模糊。
-        // 多屏同参数共享同一 frozen 位图。
+        // ---- §8.29 两级缓存 → §9.20 简化为单级：模糊层（贵）缓存保留；
+        // 压暗「成品层」缓存删除（pass 2 全屏 RTB 合成每滑杆 tick ~16MB + CPU 光栅化，不再需要）。
 
         /// <summary>模糊层缓存（单槽：同屏窗口参数一致，多屏尺寸不同时槽位互踢代价 = 重跑一次模糊）。</summary>
         static (string Key, BitmapSource Bitmap)? blurredSlot;
-        /// <summary>成品缓存（单槽：压暗滑杆连续拖动时避免堆积全屏位图）。</summary>
-        static (string Key, BitmapSource Bitmap)? finalSlot;
         static readonly object cacheGate = new object();
 
         static string WallpaperIdentity(string wpath) =>
             wpath.Length == 0 ? "none" : wpath + "|" + File.GetLastWriteTimeUtc(wpath).Ticks;
 
         /// <summary>
-        /// 合成遮罩快照。pxW/pxH 为目标屏物理像素；blurRadius 为高斯半径；dim 为压暗透明度 0~0.4。
+        /// 合成遮罩快照。pxW/pxH 为目标屏物理像素；blurRadius 为高斯半径；dim 为压暗透明度 0~0.4
+        /// （§9.20 W1：dim 不再烘进位图，原样回传由调用方叠面纱）。
         /// </summary>
         public static Curtain Compose(int pxW, int pxH, double blurRadius, double dim)
         {
-            var r = new Curtain();
+            var r = new Curtain { Dim = dim };
             BitmapImage? src = LoadWallpaper(out string how, out string wpath);
             if (src == null)
             {
@@ -52,56 +56,35 @@ namespace DeskHush
             try
             {
                 string blurKey = $"{WallpaperIdentity(wpath)}|{pxW}x{pxH}|{Math.Round(blurRadius, 1)}";
-                string finalKey = blurKey + "|" + Math.Round(dim, 3);
-                lock (cacheGate)
-                {
-                    if (finalSlot?.Key == finalKey)
-                    {
-                        r.Bitmap = finalSlot.Value.Bitmap;
-                        r.Note = "遮罩：壁纸缓存命中（" + how + "）";
-                        return r;
-                    }
-                }
-
                 BitmapSource blurred;
                 lock (cacheGate)
                 {
-                    if (blurredSlot?.Key == blurKey) blurred = blurredSlot.Value.Bitmap;
-                    else blurred = null!;
-                }
-                if (blurred == null)
-                {
-                    // pass 1：铺壁纸 + 高斯模糊（贵——全屏软件渲染 + 模糊）
-                    var visual = new DrawingVisual();
-                    using (var dc = visual.RenderOpen())
+                    if (blurredSlot?.Key == blurKey)
                     {
-                        dc.DrawRectangle(new SolidColorBrush(r.Fallback), null, new Rect(0, 0, pxW, pxH));
-                        DrawWallpaper(dc, src, pxW, pxH, out _);
+                        blurred = blurredSlot.Value.Bitmap;
+                        r.Note = "遮罩：壁纸缓存命中（" + how + "）";
                     }
-                    if (blurRadius > 0.1)
-                        visual.Effect = new BlurEffect { Radius = blurRadius, KernelType = KernelType.Gaussian };
+                    else
+                    {
+                        // pass 1：铺壁纸 + 高斯模糊（贵——全屏软件渲染 + 模糊），换壁纸/改模糊半径才重跑
+                        var visual = new DrawingVisual();
+                        using (var dc = visual.RenderOpen())
+                        {
+                            dc.DrawRectangle(new SolidColorBrush(r.Fallback), null, new Rect(0, 0, pxW, pxH));
+                            DrawWallpaper(dc, src, pxW, pxH, out _);
+                        }
+                        if (blurRadius > 0.1)
+                            visual.Effect = new BlurEffect { Radius = blurRadius, KernelType = KernelType.Gaussian };
 
-                    var rtb = new RenderTargetBitmap(pxW, pxH, 96, 96, PixelFormats.Pbgra32);
-                    rtb.Render(visual);
-                    rtb.Freeze();
-                    blurred = rtb;
-                    lock (cacheGate) blurredSlot = (blurKey, blurred);
+                        var rtb = new RenderTargetBitmap(pxW, pxH, 96, 96, PixelFormats.Pbgra32);
+                        rtb.Render(visual);
+                        rtb.Freeze();
+                        blurred = rtb;
+                        lock (cacheGate) blurredSlot = (blurKey, blurred);
+                        r.Note = "遮罩：壁纸文件（" + how + "）+ 模糊 " + (int)blurRadius + "px + 压暗 " + Math.Round(dim * 100) + "%（面纱）";
+                    }
                 }
-
-                // pass 2：压暗层单独画（模糊不该作用于压暗，Mac 版也是先模糊再压暗）——便宜
-                var dimVisual = new DrawingVisual();
-                using (var dc = dimVisual.RenderOpen())
-                {
-                    dc.DrawImage(blurred, new Rect(0, 0, pxW, pxH));
-                    dc.DrawRectangle(new SolidColorBrush(Color.FromArgb((byte)Math.Round(dim * 255), 0, 0, 0)), null,
-                        new Rect(0, 0, pxW, pxH));
-                }
-                var outBmp = new RenderTargetBitmap(pxW, pxH, 96, 96, PixelFormats.Pbgra32);
-                outBmp.Render(dimVisual);
-                outBmp.Freeze();
-                lock (cacheGate) finalSlot = (finalKey, outBmp);
-                r.Bitmap = outBmp;
-                r.Note = "遮罩：壁纸文件（" + how + "）+ 模糊 " + (int)blurRadius + "px + 压暗 " + Math.Round(dim * 100) + "%";
+                r.Bitmap = blurred;
                 return r;
             }
             catch (Exception ex)

@@ -459,10 +459,38 @@ namespace DeskHush
                 Check("desktop.ini 排除", desk.TrueForAll(f =>
                     !Path.GetFileName(f).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)));
                 Check("全为存在文件", desk.TrueForAll(File.Exists));
+                // §9.30：用户桌面 ∪ 公用桌面并集，跨目录同名去重（文件名唯一）
+                var nameSet = new HashSet<string>(
+                    desk.Select(f => Path.GetFileName(f)!), StringComparer.OrdinalIgnoreCase);
+                Check("并集·同名去重", desk.Count == nameSet.Count);
             }
             catch (Exception ex)
             {
                 Check("桌面枚举安全", false, "异常 " + ex.GetType().Name);
+            }
+
+            // 桌面游戏 v2·俄罗斯方块（§9.28 Windows 移植，对齐 Mac 自检）：注册/默认游戏选择/
+            // 姿势数/活动块 4 可见（alpha>0.99=活动块；落定 0.75）/推进 1.5 拍下落 ≥半格
+            try
+            {
+                DanceModes.Stage = (1920, 1080);
+                Check("游戏模式·tetris 注册", DanceModes.Resolve("tetris").Key == "tetris");
+                Check("游戏模式·desktopGameMode 默认 snake", Settings.Current.DesktopGameMode == "snake");
+                var tempo = new Tempo { Beat = 0, DBeat = 0, Dt = 0.4 };
+                var p0 = TetrisGame.Step(20, tempo);
+                Check("俄罗斯方块·20 姿势", p0.Length == 20);
+                int lit0 = p0.Count(p => p.Alpha > 0.99);
+                Check("俄罗斯方块·活动块 4 可见", lit0 == 4, $"{lit0} 个 alpha>0.99");
+                double avgY0 = p0.Where(p => p.Alpha > 0.99).Average(p => p.Pos.Y);
+                tempo = new Tempo { Beat = 1.5, DBeat = 1.5, Dt = 0.4 };
+                var p1 = TetrisGame.Step(20, tempo);
+                int lit1 = p1.Count(p => p.Alpha > 0.99);
+                double avgY1 = lit1 > 0 ? p1.Where(p => p.Alpha > 0.99).Average(p => p.Pos.Y) : double.MinValue;
+                Check("俄罗斯方块·推进 1.5 拍下落", lit1 == 4 && avgY1 > avgY0 + 5, $"Δy={avgY1 - avgY0:F1}");
+            }
+            catch (Exception ex)
+            {
+                Check("俄罗斯方块", false, "异常 " + ex.GetType().Name);
             }
         }
     }

@@ -179,9 +179,11 @@ namespace DeskHush
                 var shortcutAumids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var shortcutPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 {
+                    // §9.30：用户桌面 + 公用桌面并集（安装器快捷方式多落公用桌面，只扫用户桌面会误判「无快捷方式」）
                     var lnkDirs = new[]
                     {
                         Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                        Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
                     };
                     var lnkOpts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
                     int aumids = 0;
@@ -212,12 +214,23 @@ namespace DeskHush
                     else e.HasShortcut = shortcutPaths.Contains(e.Key);
                 }
 
-                // 3) 桌面文件（M6.6）：用户桌面非隐藏文件（含 .lnk——对齐 Mac「桌面 .app 也当桌面文件」；
-                //    文件夹不收，desktop.ini 跳过）。key=完整路径，不做过 GoodName 应用名清洗。
+                // 3) 桌面文件（M6.6）：用户桌面 ∪ 公用桌面（§9.30）非隐藏文件（含 .lnk——对齐 Mac
+                //    「桌面 .app 也当桌面文件」；文件夹不收，desktop.ini 跳过）。key=完整路径。
+                //    §9.30 应用目标去重：桌面 .lnk 解析目标命中已索引应用（AUMID/目标路径）→ 不生成
+                //    desktopFile 条目（否则公用桌面并入后安装器快捷方式全部与应用条目双显；
+                //    用户桌面 .lnk 同语义，顺带消除潜在双显）。
                 int beforeDesk = entries.Count;
+                var appKeys = new HashSet<string>(
+                    entries.Where(e => !e.IsDesktopFile).Select(e => e.Key),
+                    StringComparer.OrdinalIgnoreCase);
                 foreach (string f in EnumerateDesktopFiles())
                 {
-                    if (!seen.Add(f)) continue;   // 桌面 .lnk 与 AppsFolder 重名不冲突（key 维度不同）
+                    if (!seen.Add(f)) continue;   // 路径维度去重（跨目录同名已在 EnumerateDesktopFiles 处理）
+                    if (f.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string t = Shell.LinkTargetParsingName(f);
+                        if (t.Length > 0 && appKeys.Contains(t)) continue;   // 已有应用条目代表它
+                    }
                     entries.Add(new IndexEntry
                     {
                         Name = Path.GetFileNameWithoutExtension(f),
@@ -281,24 +294,35 @@ namespace DeskHush
         }
 
         /// <summary>
-        /// 桌面文件枚举（M6.6）：用户桌面目录非隐藏文件（不含子目录、不含文件夹）。
+        /// 桌面文件枚举（M6.6）：桌面非隐藏文件（不含子目录、不含文件夹）。
         /// 隐藏/系统文件由 AttributesToSkip 天然排除，desktop.ini 再显式跳过。
+        /// §9.30：补公用桌面（CommonDesktopDirectory）——Windows 桌面真实内容 = 用户桌面 ∪ 公用桌面
+        /// 并集，大量安装器把 .lnk 写到公用桌面（§9.30 盲区修复）；按完整文件名去重、用户桌面优先。
         /// </summary>
         public static List<string> EnumerateDesktopFiles()
         {
             var list = new List<string>();
-            string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            if (string.IsNullOrEmpty(desk) || !Directory.Exists(desk)) return list;
-            try
+            var dirs = new[]
             {
-                foreach (string f in Directory.EnumerateFiles(desk))
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+            };
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // §9.30 跨目录同名去重
+            foreach (string dir in dirs)
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
+                try
                 {
-                    string name = Path.GetFileName(f);
-                    if (name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
-                    list.Add(f);
+                    foreach (string f in Directory.EnumerateFiles(dir))
+                    {
+                        string name = Path.GetFileName(f);
+                        if (name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!seenNames.Add(name)) continue;   // 同名：用户桌面已收录，公用桌面跳过
+                        list.Add(f);
+                    }
                 }
+                catch { /* 单目录失败不致命 */ }
             }
-            catch { /* 单目录失败不致命 */ }
             return list;
         }
 

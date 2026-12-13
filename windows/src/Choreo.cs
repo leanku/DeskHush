@@ -120,6 +120,11 @@ namespace DeskHush
             {
                 Key = "snake", TitleKey = "Dance.Snake", UsesHomes = false, Step = (n, t, _) => SnakeGame.Step(n, t),
             });
+            // 桌面游戏 v2（§9.25 Mac / §9.28 Windows 移植）：俄罗斯方块（同样 game 专用不外露）
+            Register(new DanceModeDef
+            {
+                Key = "tetris", TitleKey = "Dance.Tetris", UsesHomes = false, Step = (n, t, _) => TetrisGame.Step(n, t),
+            });
         }
 
         static void Register(DanceModeDef m) => all[m.Key] = m;

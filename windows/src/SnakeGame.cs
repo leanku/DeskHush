@@ -4,15 +4,15 @@ using System.Collections.Generic;
 namespace DeskHush
 {
     /// <summary>
-    /// 桌面游戏·贪吃蛇（tech-design §8.20 v1 / §8.21 打磨）：图标当蛇身的贪吃蛇。
-    /// 有状态模式（区别于编舞的确定性函数）：tick 按 Tempo.DBeat 累计推进（每 0.5 拍走一格），
-    /// 渲染仍走 Pose 管线——DanceStage 的入场/暂停/还原/遮挡/防抖全部复用。
-    /// §8.21：①格子 min(W,H)/18、图标视觉≈格子 0.85（缩放基准 = 图标图像尺寸 IconSize，
-    /// m68p 误用 CellWidth 导致图标只有 ~25px——食物小到看不见，被当成「吃食不出现新图标」）
-    /// ②插值滑动——渲染位置在上一格→当前格间按 tick 进度线性插值，跳格变滑行 ③操作方式
-    /// （ai/human）：AI 贪心寻食+安全避障；自己玩经方向键/WASD（SnakeKeys 钩子）或鼠标拖动转向。
-    /// 状态按舞台尺寸分局（多屏每屏一局，互不踩踏）；尾巴同拍让位（经典蛇规则，不吃时尾格可进）；
-    /// 吃食时尾节脉冲放大（生长观感）。吃食蛇身+1（上限 n-1，留 1 个当食物）；撞墙撞身/满盘重开。
+    /// 桌面游戏·贪吃蛇（tech-design §8.20 v1 / §8.21 打磨 / §9.26~§9.27 动画对齐 Mac）：
+    /// 图标当蛇身的贪吃蛇。有状态模式（区别于编舞的确定性函数）：tick 按 Tempo.DBeat 累计推进
+    /// （每 0.4 拍走一格），渲染仍走 Pose 管线——DanceStage 的入场/暂停/还原/遮挡/防抖全部复用。
+    /// §8.21：①格子 min(W,H)/18 ②插值滑动 ③操作方式（ai/human）。
+    /// §9.26/§9.27（对齐 Mac 最终版）：①蛇身临界阻尼弹簧二阶平滑（位置+速度双连续，真弧线）
+    /// ②AI 持向评分制（长直行+一次转弯，消斜向逼近之字步）③渲染间距收紧 ×0.85（节节相接）
+    /// ④新食物淡入 0.35s ⑤重开串行过渡（旧局弹簧位快照淡出→新局淡入，期间冻结）。
+    /// 蛇头角度最短角路径插值（原版保留）；吃食尾节 Glow 脉冲（原版唯一吃食过渡，对齐 Mac 终案）；
+    /// 状态按舞台尺寸分局（多屏各玩各的）；尾巴同拍让位；吃食蛇身+1（上限 n-1）；撞死/满盘重开。
     /// </summary>
     public static class SnakeGame
     {
@@ -28,8 +28,7 @@ namespace DeskHush
             public List<Cell> Body = new();
             public List<Cell> OldBody = new();   // 上一 tick 快照（插值渲染起点）
             public Cell Dir = new(1, 0), PrevDir = new(1, 0);
-            // 转向输入队列（§8.21R 键盘延迟修）：只存最后一个会丢连按拐弯（先上后左只留左，
-            // 玩家感觉「按了没反应」）；缓冲 3 个依次消费，无效项（掉头/同向）丢弃取下一个
+            // 转向输入队列（§8.21R）：缓冲 3 个依次消费，无效项（掉头/同向）丢弃取下一个
             public readonly Queue<Cell> Pending = new();
             public Cell Food;
             public int LastN = -1;
@@ -37,6 +36,15 @@ namespace DeskHush
             public double TickAcc;
             public double Glow;                  // 吃食脉冲（尾节放大），随节拍衰减
             public int Cols, Rows;
+            // §9.27 ①弹簧平滑渲染态（只作用于渲染层，几何/棋盘逻辑零改动）
+            public List<PointD> SmP = new();     // 逐节平滑位置（index 对齐 Body）
+            public List<PointD> SmV = new();     // 逐节平滑速度（临界阻尼弹簧状态量）
+            // §9.27 ③④动画计时（初值>时长=不播；暂停 Advance(0) dt=0 自然冻结）
+            public double FoodAge = 10;          // 食物淡入计时（s），PlaceFood 归零
+            public bool ExitActive;              // 重开过渡·退场中（旧局蛇快照淡出）
+            public double ExitAge;
+            public List<PointD> ExitPoses = new();   // 旧局蛇弹簧位快照（退场渲染源）
+            public double EnterAge = 10;         // 进场计时（s）；Reset 归 0
         }
 
         static readonly Dictionary<(double, double), GameState> games = new();
@@ -45,6 +53,14 @@ namespace DeskHush
         const double BeatsPerCell = 0.4;   // 每 0.4 拍走一格（120 BPM = 2.5 格/秒，速度滑块等比缩放）。
                                            // m68q 0.5→0.4：格子制转向只能在 tick 边界生效，走格越快
                                            // 按键到生效的等待越短（平均 125ms→100ms），主观延迟下降
+
+        // §9.27 观感参数（对齐 Mac 最终版；真机复测后可调）
+        const double SpringOmega = 22.0;   // ①临界阻尼弹簧角频率 rad/s：位置+速度双连续（丝滑本质），
+                                           //  稳态跟踪滞后 ≈ 2·格速/ω ≈ 0.45 格（头略滞后于格位属预期）
+        const double AiPersistence = 0.45; // ②AI 持向减免（格）：直行不增距就延续——消斜向逼近之字步
+        const double FoodFadeDur = 0.35;   // ③新食物淡入时长（s）
+        const double ExitDur = 0.35;       // ④重开退场时长（s）：旧局蛇淡出+轻微收缩
+        const double EnterDur = 0.35;      // ④重开进场时长（s）：新局蛇淡入放大
 
         /// <summary>人工转向入口（SnakeKeys 键盘钩子 / DanceStage 鼠标拖动调用；任意线程）。
         /// 入队（去连续重按；队列满 3 丢最旧）。掉头判定在消费时做（相对当前实际方向）。</summary>
@@ -69,9 +85,12 @@ namespace DeskHush
             var st = DanceModes.Stage;
             if (n < 4 || st.W < 120 || st.H < 120) return Array.Empty<Pose>();
 
-            double cellPx = Math.Max(44, Math.Min(st.W, st.H) / 18);
-            int cols = Math.Max(6, (int)((st.W - 32) / cellPx));
-            int rows = Math.Max(6, (int)((st.H - 32) / cellPx));
+            double boardCell = Math.Max(44, Math.Min(st.W, st.H) / 18);   // 棋盘格距（游戏几何基准）
+            int cols = Math.Max(6, (int)((st.W - 32) / boardCell));
+            int rows = Math.Max(6, (int)((st.H - 32) / boardCell));
+            // §9.17 S1（对齐 Mac「蛇身太分散」定案）：渲染间距收紧 ×0.85——蛇/食物共用同一
+            // center() 映射，棋盘逻辑仍用 boardCell；图标视觉 = 收紧后格距 1.0（节节相接）
+            double cellPx = boardCell * 0.85;
             double ox = (st.W - cols * cellPx) / 2;
             double oy = (st.H - rows * cellPx) / 2;
 
@@ -87,60 +106,161 @@ namespace DeskHush
             string play = Settings.Current.DesktopSnakePlay == "human" ? "human" : "ai";
             if (n != g.LastN || play != g.LastPlay) { g.LastN = n; g.LastPlay = play; Reset(g, n); }
 
-            g.TickAcc += t.DBeat;
-            g.Glow = Math.Max(0, g.Glow - t.DBeat / BeatsPerCell * 0.4);   // 吃食脉冲 ~2.5 格衰减
-            int guard = 0;
-            while (g.TickAcc >= BeatsPerCell && guard++ < 8) { g.TickAcc -= BeatsPerCell; Tick(g, n, play); }
+            // ④退场期冻结游戏推进（TickAcc/DBeat 不累计；键盘 Pending 保留，进场后生效）
+            if (!g.ExitActive)
+            {
+                g.TickAcc += t.DBeat;
+                g.Glow = Math.Max(0, g.Glow - t.DBeat / BeatsPerCell * 0.4);   // 吃食脉冲 ~2.5 格衰减
+                int guard = 0;
+                while (g.TickAcc >= BeatsPerCell && guard++ < 8) { g.TickAcc -= BeatsPerCell; Tick(g, n, play); }
+            }
+
+            // ③④动画计时（Dt=0 暂停定格自然冻结）
+            g.FoodAge += t.Dt;
+            g.EnterAge += t.Dt;
+            if (g.ExitActive) g.ExitAge += t.Dt;
 
             // 插值进度：本 tick 剩余节拍 / 每格节拍 → 0~1 连续滑动
             double prog = Math.Clamp(g.TickAcc / BeatsPerCell, 0, 1);
-            // 图标视觉 ≈ 格子 0.85：基准 = 图标图像尺寸（IconSize）——m68p 误用 CellWidth（190）
-            // 而图标图像本身只有 IconSize（112），视觉仅 ~25px，食物 ~17px 近乎不可见
-            double iconScale = cellPx * 0.85 / Math.Max(LayoutCell.IconSize, 1);
+            double iconScale = cellPx * 1.0 / Math.Max(LayoutCell.IconSize, 1);
             double tailBoost = 1 + 0.18 * g.Glow;
 
-            // 渲染：蛇身（上一格→当前格插值）+ 食物，多余图标隐藏（吃食增长有图标加入感）
-            var poses = new Pose[n];
-            int idx = 0;
+            // ④退场渲染：旧局蛇快照整体淡出 + 轻微收缩（位置=重开瞬间的弹簧位定格）。
+            // 串行独占图标池（快照节数 ≤ n-1），退完转新局进场。alpha 线性、scale ×0.9 收缩。
+            if (g.ExitActive)
+            {
+                double k = Math.Clamp(g.ExitAge / ExitDur, 0, 1);
+                if (k >= 1)
+                {
+                    g.ExitActive = false;
+                }
+                else
+                {
+                    var poses = new Pose[n];
+                    int idx = 0;
+                    for (int i = 0; i < g.ExitPoses.Count && idx < n; i++, idx++)
+                        poses[idx] = new Pose { Pos = g.ExitPoses[i], RotDeg = 0, Scale = iconScale * 0.96 * (1 - 0.1 * k), Alpha = 1 - k };
+                    for (; idx < n; idx++)
+                        poses[idx] = new Pose { Pos = new PointD(ox, oy), RotDeg = 0, Scale = 0.5, Alpha = 0 };
+                    return poses;
+                }
+            }
+
+            // ④进场系数：新局蛇淡入放大（alpha easeOut 0→1 + scale 0.8→1）
+            double enterK = Math.Clamp(g.EnterAge / EnterDur, 0, 1);
+            double enterEase = 1 - Math.Pow(1 - enterK, 3);
+
+            // 目标位置：现有直线插值几何（§9.26 不动——平滑只作用于渲染层）
+            int count = Math.Min(g.Body.Count, n);
+            var targets = new PointD[count];
+            for (int i = 0; i < count; i++)
+            {
+                var from = i < g.OldBody.Count ? g.OldBody[i] : g.Body[i];   // 新尾节从原位弹出
+                targets[i] = Lerp(Center(from, ox, oy, cellPx), Center(g.Body[i], ox, oy, cellPx), prog);
+            }
+
+            // §9.27 ①蛇身临界阻尼弹簧平滑：位置+速度双连续——一阶低通的位置连续但速度仍在
+            // tick 边界跳变，弹簧（二阶）连加速度也连续，转弯是真弧线。解析解任意 dt 无条件稳定；
+            // Dt=0（暂停定格 Advance(0)）自然冻结。重开/首次 snap（pos=target、vel=0）；
+            // 吃食增长保留已有节弹簧态、新尾节 snap 原位（对齐「从原位弹出」）。
+            if (g.SmP.Count != count)
+            {
+                var rebuiltP = new List<PointD>(count);
+                var rebuiltV = new List<PointD>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    rebuiltP.Add(i < g.SmP.Count ? g.SmP[i] : targets[i]);
+                    rebuiltV.Add(i < g.SmV.Count ? g.SmV[i] : new PointD(0, 0));
+                }
+                g.SmP = rebuiltP; g.SmV = rebuiltV;
+            }
+            if (t.Dt > 0)
+            {
+                double e = Math.Exp(-SpringOmega * t.Dt);
+                double d = t.Dt;
+                for (int i = 0; i < count; i++)
+                {
+                    var p = g.SmP[i]; var v = g.SmV[i];
+                    // x 轴：c1=位移差 c2=速度+ω·c1 → p'=target+(c1+c2·dt)·e，v'=(c2−ω·(c1+c2·dt))·e
+                    double c1x = p.X - targets[i].X;
+                    double c2x = v.X + SpringOmega * c1x;
+                    double s1x = c1x + c2x * d;
+                    p.X = targets[i].X + s1x * e;
+                    v.X = (c2x - SpringOmega * s1x) * e;
+                    // y 轴同式
+                    double c1y = p.Y - targets[i].Y;
+                    double c2y = v.Y + SpringOmega * c1y;
+                    double s1y = c1y + c2y * d;
+                    p.Y = targets[i].Y + s1y * e;
+                    v.Y = (c2y - SpringOmega * s1y) * e;
+                    g.SmP[i] = p; g.SmV[i] = v;
+                }
+            }
+
+            // 蛇头最短角路径连续插值（原版保留 = Mac 终态）：转弯时头平滑扫过中间角度。
             double headRot = LerpAngle(DirDeg(g.PrevDir), DirDeg(g.Dir), prog);
-            for (int i = 0; i < g.Body.Count && idx < n; i++, idx++)
+
+            // 渲染：蛇身（弹簧平滑位置）+ 食物，多余图标隐藏（吃食增长有图标加入感）。
+            // ④进场期 alpha/scale 乘 enterEase；进场完成后恒 1/1 无开销差异。
+            var outPoses = new Pose[n];
+            int oidx = 0;
+            for (int i = 0; i < count && oidx < n; i++, oidx++)
             {
                 bool head = i == 0;
                 bool tailGlow = !head && i == g.Body.Count - 1;
-                var from = i < g.OldBody.Count ? g.OldBody[i] : g.Body[i];   // 新尾节从原位弹出
-                poses[idx] = new Pose
+                double s = (head ? iconScale * 1.05 : iconScale * 0.96) * (tailGlow ? tailBoost : 1);
+                outPoses[oidx] = new Pose
                 {
-                    Pos = Lerp(Center(from, ox, oy, cellPx), Center(g.Body[i], ox, oy, cellPx), prog),
+                    Pos = g.SmP[i],
                     RotDeg = head ? headRot : 0,
-                    Scale = (head ? iconScale * 1.05 : iconScale * 0.88) * (tailGlow ? tailBoost : 1),
-                    Alpha = 1,
+                    Scale = s * (0.8 + 0.2 * enterEase),
+                    Alpha = enterEase,
                 };
             }
-            if (idx < n)
-                // 食物呼吸（§8.21R 观感）：连续正弦（周期 2 拍 ≈1s，无突变点）——m68q 用的
-                // 鼓点 Pulse 是「过拍点燃+167ms 指数衰减」的急促爆闪，快而生硬
-                poses[idx++] = new Pose { Pos = Center(g.Food, ox, oy, cellPx), RotDeg = 0, Scale = iconScale * 0.75 * (0.93 + 0.07 * (0.5 - 0.5 * Math.Cos(t.Beat * Math.PI))), Alpha = 1 };
-            for (; idx < n; idx++)
-                poses[idx] = new Pose { Pos = Center(g.Food, ox, oy, cellPx), RotDeg = 0, Scale = 0.5, Alpha = 0 };
-            return poses;
+            if (oidx < n)
+            {
+                // 食物呼吸（§8.21R 观感）：连续正弦（周期 2 拍，无突变点）+ §9.27 ③淡入（×④进场系数）
+                double breathe = 0.93 + 0.07 * (0.5 - 0.5 * Math.Cos(t.Beat * Math.PI));
+                double fadeRaw = Math.Clamp(g.FoodAge / FoodFadeDur, 0, 1);
+                double fade = (1 - Math.Pow(1 - fadeRaw, 3)) * enterEase;
+                outPoses[oidx++] = new Pose
+                {
+                    Pos = Center(g.Food, ox, oy, cellPx), RotDeg = 0,
+                    Scale = iconScale * 0.75 * breathe * (0.5 + 0.5 * fade),
+                    Alpha = fade,
+                };
+            }
+            for (; oidx < n; oidx++)
+                outPoses[oidx] = new Pose { Pos = Center(g.Food, ox, oy, cellPx), RotDeg = 0, Scale = 0.5, Alpha = 0 };
+            return outPoses;
         }
 
         static void Reset(GameState g, int n)
         {
+            // §9.27 ④：串行过渡——有旧蛇时先淡出（快照当前弹簧位定格），新局随后进场淡入。
+            // 旧蛇为空（首帧建局）则跳过退场只进场；键盘 Pending 保留（进场后生效）。
+            if (g.SmP.Count > 0)
+            {
+                g.ExitActive = true;
+                g.ExitAge = 0;
+                g.ExitPoses = new List<PointD>(g.SmP);
+            }
+            g.EnterAge = 0;
             g.Body.Clear();
             int midY = g.Rows / 2, startX = Math.Max(1, g.Cols / 6);
             int len = Math.Max(3, Math.Min(6, n / 4));
             for (int i = 0; i < len; i++) g.Body.Add(new Cell(Math.Max(0, startX - i), midY));
             g.Dir = g.PrevDir = new Cell(1, 0);
-            g.Pending.Clear();
             g.TickAcc = 0;
             g.Glow = 0;
             g.OldBody = new List<Cell>(g.Body);   // 插值基线与初始蛇身一致（不跨图滑动）
+            g.SmP.Clear(); g.SmV.Clear();          // §9.27：新局 snap 起始位，不跨局滑行
             PlaceFood(g);
         }
 
         static void PlaceFood(GameState g)
         {
+            g.FoodAge = 0;   // §9.27 ③：新食物淡入计时归零
             for (int tries = 0; tries < g.Cols * g.Rows; tries++)
             {
                 var c = new Cell(rng.Next(g.Cols), rng.Next(g.Rows));
@@ -193,37 +313,22 @@ namespace DeskHush
             else
             {
                 PlaceFood(g);
-                g.Glow = 1;   // 尾节脉冲：生长观感（尾格本拍不空出 + 放大）
+                g.Glow = 1;   // 尾节脉冲（原版唯一吃食过渡，对齐 Mac 终案）：尾格本拍不空出 + 放大
             }
             if (g.Body.Count >= maxLen) Reset(g, n);   // 满盘通关：重开一局
         }
 
-        /// <summary>AI 方向决策：贪心朝食物（主轴优先）+ 安全避障（不出界/不撞身含尾巴让位/
-        /// 不掉头）；贪心方向不安全时在其余方向里随机找一条活路，全堵返回当前方向（判死重开）。</summary>
+        /// <summary>AI 方向决策（§9.27 持向版，对齐 Mac）：安全方向（不掉头/不出界/不撞身含尾巴
+        /// 让位）里选「到食物曼哈顿距离 − AiPersistence·同向减免 + 微扰」最小者。旧版「主轴优先」
+        /// 在 |dx|==|dy| 时每 tick 换主轴 → 交替轴步之字形；持向减免让直行只要不增距就延续，
+        /// 路径变「长直行 + 一次转弯」的 L 形（总路程不变）。直行增距（食物在垂直轴）时转弯仍
+        /// 胜出，不会冲过头。全堵返回当前方向（判死重开，对齐旧版）。</summary>
         static Cell AiDir(GameState g, Cell head)
         {
-            int dx = Math.Sign(g.Food.X - head.X), dy = Math.Sign(g.Food.Y - head.Y);
-            var prefs = new List<Cell>();
-            if (Math.Abs(g.Food.X - head.X) >= Math.Abs(g.Food.Y - head.Y))
-            {
-                if (dx != 0) prefs.Add(new Cell(dx, 0));
-                if (dy != 0) prefs.Add(new Cell(0, dy));
-            }
-            else
-            {
-                if (dy != 0) prefs.Add(new Cell(0, dy));
-                if (dx != 0) prefs.Add(new Cell(dx, 0));
-            }
-            var others = new List<Cell> { new(1, 0), new(-1, 0), new(0, 1), new(0, -1) };
-            for (int i = others.Count - 1; i > 0; i--)
-            {
-                int j = rng.Next(i + 1);
-                (others[i], others[j]) = (others[j], others[i]);
-            }
-            foreach (var d in others)
-                if (!prefs.Contains(d)) prefs.Add(d);
-
-            foreach (var d in prefs)
+            Cell? best = null;
+            double bestScore = double.PositiveInfinity;
+            var candidates = new[] { new Cell(1, 0), new Cell(-1, 0), new Cell(0, 1), new Cell(0, -1) };
+            foreach (var d in candidates)
             {
                 if (d.X == -g.Dir.X && d.Y == -g.Dir.Y) continue;   // 不掉头
                 var nxt = new Cell(head.X + d.X, head.Y + d.Y);
@@ -232,9 +337,13 @@ namespace DeskHush
                 bool hit = nxt.X < 0 || nxt.X >= g.Cols || nxt.Y < 0 || nxt.Y >= g.Rows;
                 for (int i = 0; i < checkLen && !hit; i++)
                     if (g.Body[i].X == nxt.X && g.Body[i].Y == nxt.Y) hit = true;
-                if (!hit) return d;
+                if (hit) continue;
+                double score = Math.Abs(g.Food.X - nxt.X) + Math.Abs(g.Food.Y - nxt.Y);
+                if (d.X == g.Dir.X && d.Y == g.Dir.Y) score -= AiPersistence;   // 持向减免
+                score += (rng.NextDouble() - 0.5) * 0.1;                        // 微扰破平局（路径多样性）
+                if (score < bestScore) { bestScore = score; best = d; }
             }
-            return g.Dir;   // 全堵：沿原方向撞死 → Tick 重开
+            return best ?? g.Dir;
         }
 
         static PointD Center(Cell c, double ox, double oy, double cellPx)

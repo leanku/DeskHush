@@ -33,6 +33,10 @@ namespace DeskHush
         Point? dragAt;
         const double DragThreshold = 24;   // 拖动超过此像素才转向（防误触）
 
+        /// <summary>游戏呈现（§8.20 贪吃蛇 / §9.28 俄罗斯方块）：棋盘类共用分支（透明背景/
+        /// 格子不命中/幅度不参与/图标中心对齐/无阴影）。</summary>
+        bool IsGameMode => mode.Key == "snake" || mode.Key == "tetris";
+
         bool SnakeInputActive =>
             mode.Key == "snake"
             && Settings.Current.DesktopSnakePlay == "human";
@@ -61,8 +65,13 @@ namespace DeskHush
             if (IsMouseCaptured) ReleaseMouseCapture();
         }
 
-        /// <summary>键盘钩子生命周期：仅游戏态+自己玩+跑帧中挂钩（遮罩 NOACTIVATE 收不到键盘）。</summary>
-        void UpdateSnakeInput() => SnakeKeys.SetActive(SnakeInputActive && loopRunning);
+        /// <summary>键盘钩子生命周期：仅游戏态+跑帧中挂钩（遮罩 NOACTIVATE 收不到键盘）。
+        /// snake：自己玩才挂（拖动转向另路）；tetris：ai 模式也挂——键盘输入=随时接管（§9.25）。</summary>
+        void UpdateSnakeInput()
+        {
+            SnakeKeys.SetActive(SnakeInputActive && loopRunning);
+            TetrisKeys.SetActive(mode.Key == "tetris" && loopRunning);
+        }
 
         void OnReset() => ClearStage();
 
@@ -128,10 +137,9 @@ namespace DeskHush
         public void Rebuild(List<IndexEntry> entries, string danceMode, bool labels)
         {
             mode = DanceModes.Resolve(danceMode);
-            // 蛇模式舞台可命中（§8.23）：Canvas Background=null 不参与 WPF 命中测试，
-            // 格子/阴影又全部关闭命中（防误选图标）→ 拖动转向事件无处着落从未触发；
-            // 透明刷参与命中。其余模式保持 null：空区点击落遮罩窗原语义（右键桌面菜单等）
-            Background = mode.Key == "snake" ? System.Windows.Media.Brushes.Transparent : null;
+            // 游戏（§8.23/§9.28）：舞台可命中 + 格子不命中测试——鼠标事件直达舞台做拖动转向
+            // （snake），点击不误选图标。其余模式保持 null：空区点击落遮罩窗原语义（右键桌面菜单等）
+            Background = IsGameMode ? System.Windows.Media.Brushes.Transparent : null;
             double size = Math.Clamp(Settings.Current.DesktopDanceIconSize, 0.5, 1.5);
             var sig = $"{mode.Key}|{labels}|{entries.Count}|{size}|{string.Join(",", entries.Select(e => e.Key))}";
             if (sig == lastSignature && cells.Count == entries.Count)
@@ -156,8 +164,8 @@ namespace DeskHush
                     CacheMode = new BitmapCache(1.0),
                 };
                 c.DoubleClicked += FireActivate;
-                // 贪吃蛇（§8.21）：格子不命中测试——鼠标事件直达舞台做拖动转向，点击不误选图标
-                if (mode.Key == "snake") c.IsHitTestVisible = false;
+                // 游戏（§8.21/§9.28）：格子不命中测试——鼠标事件直达舞台，点击不误选图标
+                if (IsGameMode) c.IsHitTestVisible = false;
                 Canvas.SetLeft(c, 0);
                 Canvas.SetTop(c, 0);
                 cells.Add(c);
@@ -389,8 +397,8 @@ namespace DeskHush
             // 幅度倍率（2026-12-10 控制组定案）：对 Pose 做相对锚点缩放——home 类锚各自
             // home，列队类锚舞台中心；位移/旋转/缩放偏移等比放大，静态值不受影响。
             // flash 拼形例外：位置是骨架本身，幅度已在 Flash 内作用于步距/下蹲/倾斜；
-            // snake 游戏例外：位置是网格坐标，幅度不参与（§8.20）
-            if (mode.Key != "flash" && mode.Key != "snake")
+            // 游戏例外（§8.20/§9.28）：位置是网格坐标，幅度不参与
+            if (mode.Key != "flash" && !IsGameMode)
             {
                 double cx = ActualWidth / 2, cy = ActualHeight / 2;
                 for (int i = 0; i < poses.Length; i++)
@@ -408,7 +416,7 @@ namespace DeskHush
 
             double stageH = Math.Max(ActualHeight, 1);
             bool isFigure = mode.Key == "flash";
-            bool isGame = mode.Key == "snake";
+            bool isGame = IsGameMode;
 
             // 入场插值（§8.17/§8.18）：渲染时钟计（不受暂停/速度影响），1.2s ease-out quint
             // + 按离重心距离错落 0~0.3s 起步；目标位每帧随动作更新，淡入=各自身程前 35%
@@ -454,7 +462,7 @@ namespace DeskHush
                 cell.MotionRotate.Angle = p.RotDeg;
                 if (isGame)
                 {
-                    // 蛇模式图标中心对齐（§8.23）：图标在格子盒内顶部对齐（StackPanel：图标
+                    // 游戏图标中心对齐（§8.23）：图标在格子盒内顶部对齐（StackPanel：图标
                     // 6+IconSize+2，标签在下）——视觉中心距格心 dy=(CellHeight/2-6-IconSize/2)·s；
                     // 蛇头绕格心转 ±90°/180° 时视觉中心被甩到侧面（身体不转看不出来）。
                     // 反解旋转后的图标中心偏移 v'=(dy·sinθ, −dy·cosθ)，把「图标视觉中心」钉在 Pos
@@ -474,7 +482,7 @@ namespace DeskHush
                 int z = isFigure ? p.Z : (int)p.Pos.Y;
                 if (i < lastZ.Length && lastZ[i] != z) { lastZ[i] = z; Panel.SetZIndex(cell, z); }
                 // 接触阴影（§8.12）：锚在地面（home 底边 / 舞台底线），图标腾空 → 阴影收窄变淡
-                // snake 游戏（§8.20）：网格俯视语义无地面锚，不画阴影
+                // 游戏（§8.20/§9.28）：网格俯视语义无地面锚，不画阴影
                 if (!isFigure && !isGame)
                 {
                     double gw = LayoutCell.CellWidth * size;
