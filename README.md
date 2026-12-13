@@ -90,6 +90,16 @@ Since v1.0.0 the common desktop (`C:\Users\Public\Desktop`, where many installer
 **How do I remove it?**
 Mac: drag `DeskHush.app` to the Trash. Windows: delete `DeskHush.exe`. It installs nothing else; it only leaves a small settings-and-cache folder (locations in [PRIVACY.md](PRIVACY.md)) — delete it to remove everything.
 
+## Tested Environments
+
+| Platform | Environment | Status |
+|----------|-------------|--------|
+| macOS 14.2+ | Intel Mac | ✅ Tested |
+| Windows 11 (64-bit) | Intel PC | ✅ Tested |
+| macOS 14.2+ | M-series Mac (Apple Silicon) | ⚠️ Not tested |
+
+The Mac bundle ships native Apple Silicon support (a universal2 binary), so M-series Macs should work out of the box without Rosetta. I don't own an M-series machine, so **this path is untested** — if you have one, please give it a try and [report back](../../issues); I'll follow up on any problems right away.
+
 ## How it keeps your desktop safe
 
 The app **never moves, hides, renames or deletes a real icon, and never changes any Finder / Explorer or system setting**. It does one thing: it opens its own window just above the desktop icon layer, lays a sheet of wallpaper over the real icons, and draws copies of the icons inside it.
