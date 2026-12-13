@@ -9,6 +9,7 @@ DerivedData/
 .build/
 bin/
 obj/
+windows/publish/
 
 # Xcode / SwiftPM
 *.xcodeproj
