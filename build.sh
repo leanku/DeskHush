@@ -8,13 +8,30 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-swift build --disable-sandbox -c release
+# 架构：默认只编当前这台 Mac 的架构（本地迭代快）；ARCHS="arm64 x86_64" ./build.sh
+# 编 universal2 通用版（发布用）。SwiftPM 资源访问器要求经 swift build 产出，
+# 故逐架构各跑一次 swift build，再 lipo 合并（一次出 fat 需要 xcbuild，本机没有）。
+ARCHS="${ARCHS:-$(uname -m)}"
 
-# 裸二进制 + 资源包（诊断直跑用；两者必须成对，缺 bundle 则 Bundle.module 静默失败）
-rm -rf build/DeskHush build/DeskHush_DeskHush.bundle
+SLICES=()
+for arch in $ARCHS; do
+    echo "==> swift build ($arch)"
+    swift build --triple "${arch}-apple-macosx" --disable-sandbox -c release
+    SLICES+=(".build/${arch}-apple-macosx/release/DeskHush")
+done
+
+BIN=build/DeskHush
 mkdir -p build
-cp .build/release/DeskHush build/DeskHush
-cp -R .build/release/DeskHush_DeskHush.bundle build/
+if [ "${#SLICES[@]}" -gt 1 ]; then
+    lipo -create "${SLICES[@]}" -output "$BIN"
+else
+    cp "${SLICES[0]}" "$BIN"
+fi
+
+# 资源包（诊断直跑用；裸二进制必须与 bundle 成对，缺 bundle 则 Bundle.module 静默失败。
+# bundle 是纯资源，任意架构切片的都一样）
+rm -rf build/DeskHush_DeskHush.bundle
+cp -R ".build/${arch}-apple-macosx/release/DeskHush_DeskHush.bundle" build/
 
 # —— .app 组装（§9.9）——
 APP=build/DeskHush.app
@@ -92,7 +109,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-cp .build/release/DeskHush "$APP/Contents/MacOS/DeskHush"
+cp "$BIN" "$APP/Contents/MacOS/DeskHush"
 cp -R .build/release/DeskHush_DeskHush.bundle "$APP/Contents/Resources/"
 
 # —— 裸二进制 Dock 图标（§9.22，2026-12-12）——
@@ -114,5 +131,5 @@ rm -f "$BAKE_RSRC"
 # ad-hoc 签名（本地运行免 Gatekeeper；新 TCC 身份首次启动需重新授权屏幕录制）
 codesign --force --deep -s - "$APP" 2>/dev/null || echo "codesign 跳过（无签名工具）"
 
-echo "构建完成：build/DeskHush.app（含图标）+ build/DeskHush（裸二进制诊断用）"
+echo "构建完成：build/DeskHush.app（${ARCHS}，含图标）+ build/DeskHush（裸二进制诊断用）"
 echo "试运行：./build/DeskHush --self-test"
