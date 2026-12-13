@@ -15,7 +15,7 @@ struct FolderData: Codable {
 enum EntryOrder {
 
     private static let storageKey = "entryOrder"
-    private static let defaults = UserDefaults.standard
+    private static let defaults = AppDefaults.standard
 
     /// 手动排序过的条目 key 列表（文件夹占位 `folder:<id>` 也在其中）
     static var keys: [String] {
@@ -44,7 +44,7 @@ enum EntryOrder {
 enum FolderStore {
 
     private static let storageKey = "folders"
-    private static let defaults = UserDefaults.standard
+    private static let defaults = AppDefaults.standard
 
     static var folders: [String: FolderData] {
         get {
@@ -100,7 +100,7 @@ enum FolderStore {
 enum UsageStore {
 
     private static let storageKey = "usage"
-    private static let defaults = UserDefaults.standard
+    private static let defaults = AppDefaults.standard
     private static var pending: [String: Int] = [:]
 
     static func count(for key: String) -> Int {
@@ -143,7 +143,7 @@ enum DesktopVisibleStore {
     static let changedNotification = Notification.Name("deskHushDesktopVisibleChanged")
 
     private static let storageKey = "desktopVisibleKeys"
-    private static let defaults = UserDefaults.standard
+    private static let defaults = AppDefaults.standard
 
     static var keys: [String] {
         get { defaults.stringArray(forKey: storageKey) ?? [] }
@@ -182,7 +182,7 @@ enum DesktopVisibleStore {
 enum DesktopShelfOrder {
 
     private static let storageKey = "desktopShelfOrder"
-    private static let defaults = UserDefaults.standard
+    private static let defaults = AppDefaults.standard
 
     static var keys: [String] {
         get { defaults.stringArray(forKey: storageKey) ?? [] }

@@ -16,6 +16,21 @@ enum WallpaperProvider {
         originalCache[displayID(of: screen)]
     }
 
+    /// §9.20 M2：壁纸身份（URL+mtime，毫秒级）与动态性（多帧）判定，后台回调。
+    /// screen 须在主线程捕获（AppKit 线程约束）。
+    static func wallpaperIdentity(for screen: NSScreen, completion: @escaping (_ identity: String?, _ dynamic: Bool) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else {
+                completion(nil, false)
+                return
+            }
+            let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+            var dynamic = false
+            if let src = CGImageSourceCreateWithURL(url as CFURL, nil) { dynamic = CGImageSourceGetCount(src) > 1 }
+            completion(url.absoluteString + "|\(Int(mtime?.timeIntervalSince1970 ?? 0))", dynamic)
+        }
+    }
+
     /// 取某屏壁纸画面，主线程回调。三级依次尝试：截壁纸层 → 壁纸文件 → nil（调用方纯色兜底）。
     /// fastReveal：截屏与文件双路并发，谁先就绪先显示谁——黑屏时间 = min(两路)，而非串行相加（M3 反馈）。
     /// completionQueue：nil = 调用方线程直接回调（默认 .main；壁纸层用 nil 让就绪信号绕开主队列）
@@ -95,7 +110,7 @@ enum WallpaperProvider {
 
     /// 各帧平均亮度缓存（内存 + UserDefaults 持久化：二次启动免重扫，首启也已用 64px 缩略图提速）
     private static var luminanceCache: [URL: [Double]] = {
-        let saved = UserDefaults.standard.dictionary(forKey: "wallpaperLuminance.v1") as? [String: [Double]] ?? [:]
+        let saved = AppDefaults.standard.dictionary(forKey: "wallpaperLuminance.v1") as? [String: [Double]] ?? [:]
         var map: [URL: [Double]] = [:]
         for (key, values) in saved {
             if let url = URL(string: key) { map[url] = values }
@@ -105,7 +120,7 @@ enum WallpaperProvider {
 
     private static func persistLuminanceCache() {
         let saved = Dictionary(uniqueKeysWithValues: luminanceCache.map { ($0.key.absoluteString, $0.value) })
-        UserDefaults.standard.set(saved, forKey: "wallpaperLuminance.v1")
+        AppDefaults.standard.set(saved, forKey: "wallpaperLuminance.v1")
     }
 
     private static func fromFile(screen: NSScreen) -> CGImage? {
@@ -187,6 +202,32 @@ enum WallpaperProvider {
 
 // MARK: - 壁纸视图
 
+/// §9.31 收拢态桌面右键转发：空白处右键合成 CGEvent 投递 Finder，桌面原生菜单照常弹出
+/// （对齐 Windows M6.5 ForwardDesktopContextMenu；左键仍无动作，避免点到被盖住的隐形真实图标）。
+/// 权限模型与 SnakeKeys 一致：CGEventPostToPid 需辅助功能权限，未授权静默降级。
+enum DesktopEventForward {
+
+    /// 把视图内右键事件转发给 Finder 桌面（原生菜单）。失败/未授权静默（记 log）。
+    static func forwardRightClick(event: NSEvent, in view: NSView) {
+        guard AXIsProcessTrusted() else {
+            NSLog("[DeskHush] 桌面右键转发：未授权辅助功能，静默降级")
+            return
+        }
+        guard let finder = NSWorkspace.shared.runningApplications.first(
+            where: { $0.bundleIdentifier == "com.apple.finder" }) else { return }
+        // 视图坐标 → 窗口坐标 → 屏幕全局坐标 → CG 坐标（y 从顶部算起）
+        let inView = view.convert(event.locationInWindow, from: nil)
+        let screenPoint = view.window?.convertToScreen(NSRect(origin: inView, size: .zero)).origin ?? inView
+        let primary = NSScreen.screens.first?.frame ?? NSScreen.main!.frame
+        let cgPoint = CGPoint(x: screenPoint.x, y: primary.maxY - screenPoint.y)
+        for type: CGEventType in [.rightMouseDown, .rightMouseUp] {
+            guard let e = CGEvent(mouseEventSource: nil, mouseType: type,
+                                  mouseCursorPosition: cgPoint, mouseButton: .right) else { continue }
+            e.postToPid(finder.processIdentifier)
+        }
+    }
+}
+
 /// 画壁纸的层视图：CGImage + resizeAspectFill（tech-design 细则 1）。
 /// 无壁纸图时回退系统填充色，再不行暗色兜底。
 final class WallpaperView: NSView {
@@ -214,6 +255,11 @@ final class WallpaperView: NSView {
         readyFired = true
         readyLock.unlock()
         if first { onReady?() }
+    }
+
+    /// §9.31：空白处右键（格子命中时 GridCell 自有菜单不冒泡到此）→ 转发 Finder 原生菜单
+    override func rightMouseDown(with event: NSEvent) {
+        DesktopEventForward.forwardRightClick(event: event, in: self)
     }
 
     /// 主线程调用（仅贴图，就绪信号见 markReadyIfNeeded）
@@ -361,9 +407,11 @@ final class TidyController: NSObject {
             self.rebuildWindows()
             self.refreshWallpapers()
         })
-        // 定时器兜底：动态壁纸推进 / 定时换壁纸没有系统通知可用
+        // §9.20 M2：定时兜底走「身份快检」——壁纸未变（静态）时零截屏零位图分配；
+        // macOS 无公开的壁纸变更通知（didActivateWallpaper 不存在），60s 周期保留但
+        // 未变化时退化为毫秒级 URL+mtime 检查；动态壁纸不受门控（帧随时间推进）
         refreshTimer = Timer.scheduledTimer(withTimeInterval: Const.refreshInterval, repeats: true) { [weak self] _ in
-            self?.refreshWallpapers()
+            self?.refreshWallpapersIfChanged()
         }
         // 桌面显示条目变动（启动台右键勾选/设置页移除）→ 桌面层即时增删
         observers.append(NotificationCenter.default.addObserver(
@@ -387,6 +435,21 @@ final class TidyController: NSObject {
         refreshTimer?.invalidate()
         refreshTimer = nil
     }
+
+    /// §9.20 M2：定时兜底的门控入口——壁纸身份（URL+mtime）未变且非动态 → 直接返回，
+    /// 不再全屏截取。直接刷新路（tidyOn/Space 切换/屏幕变化）仍走 refreshWallpapers 不受门控。
+    private func refreshWallpapersIfChanged() {
+        guard let screen = NSScreen.screens.first else { return }
+        WallpaperProvider.wallpaperIdentity(for: screen) { [weak self] ident, dynamic in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if !dynamic, ident == self.lastWallpaperIdentity { return }
+                self.lastWallpaperIdentity = ident
+                self.refreshWallpapers()
+            }
+        }
+    }
+    private var lastWallpaperIdentity: String?   // §9.20 M2：上次壁纸身份快检结果
 
     private func rebuildWindows() {
         wallpaperWindows.forEach { $0.orderOut(nil) }
@@ -651,6 +714,12 @@ final class DesktopShelfView: NSView {
         return super.hitTest(point)
     }
 
+    /// §9.31：收拢态空白处右键 → 转发 Finder 原生菜单（覆盖 snakeInputActive 命中 self
+    /// 的场景与所有空白处冒泡；图标命中走 GridCell 自有菜单，不会到这里）
+    override func rightMouseDown(with event: NSEvent) {
+        DesktopEventForward.forwardRightClick(event: event, in: self)
+    }
+
     /// 收拢时保持桌面显示的条目：ShowAll 开 = 全部应用与文件；关 = 逐个勾选清单
     /// （文件夹不参与钉选；M4.1 desktopShelfShowAll，PRD §7.1）
     func refresh() {
@@ -671,15 +740,19 @@ final class DesktopShelfView: NSView {
         // 排列解析：跳舞/游戏呈现固定用 GridView 作 home 提供者（§9.1/§9.6）；静态排列 = follow 语义
         let s = SettingsCenter.shared.schema
         let isDance = s.desktopPresentation == "dance" || s.desktopPresentation == "game"
-        // §9.6：game 呈现强制 snake 模式（舞动作下拉不外露该模式）
-        let danceModeKey = s.desktopPresentation == "game" ? "snake" : s.desktopDanceMode
+        // §9.6：game 呈现按「游戏选择」强制有状态模式（§9.25 tetris 落地；下拉不外露）
+        let danceModeKey = s.desktopPresentation == "game"
+            ? (s.desktopGameMode == "tetris" ? "tetris" : "snake")
+            : s.desktopDanceMode
         let mode: LayoutModeOption = isDance ? .grid
             : (s.desktopShelfLayout == .follow
                 ? s.layoutMode
                 : LayoutModeOption(rawValue: s.desktopShelfLayout.rawValue) ?? .grid)
         // §9.19：名称标签分流——静态排列用 desktopShelfLabels（默认开），
-        // 跳舞/游戏用 desktopDanceLabels（默认关：移动标签是噪音且破坏拼形轮廓）
-        let labels = isDance ? s.desktopDanceLabels : s.desktopShelfLabels
+        // 跳舞/游戏用 desktopDanceLabels（默认关：移动标签是噪音且破坏拼形轮廓）；
+        // §9.25：tetris 棋盘内标签强制关（棋盘语义，标签是噪音）
+        let isTetris = s.desktopPresentation == "game" && s.desktopGameMode == "tetris"
+        let labels = isTetris ? false : (isDance ? s.desktopDanceLabels : s.desktopShelfLabels)
 
         // 排列模式或标签/分页态变了 → 重建布局实例（§9.4：跳舞单页、静态分页）
         // §9.11：重建包裹禁隐式动画（呈现切换闪动卡顿）

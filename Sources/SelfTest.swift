@@ -291,18 +291,53 @@ enum SelfTest {
                             var ground: DanceModes.GroundAnchor? = nil
                             let st = DanceStageGeometry(w: 2560, h: 1440)
                             var tempo = DanceTempo()
+                            // §9.27：食物淡入计时需 dt 推进（0.4s > foodFadeDur → alpha=1），
+                            // 否则首调 alpha=0、「蛇身+食物应可见 ≥4」误报
+                            tempo.dt = 0.4
                             let p0 = SnakeGame.step(10, tempo, st, &ground)
                             assert(p0.count == 10, "贪吃蛇姿势数 \(p0.count)/10")
                             assert(ground == nil, "贪吃蛇不应产出接触阴影（对齐 Windows §8.20）")
                             let visible = p0.filter { $0.alpha > 0.5 }.count
                             assert(visible >= 4, "蛇身+食物应可见（≥4），实际 \(visible)")
                             // 推进 1.5 格：tick 1 次后插值进度 0.5（tick 边界 prog=0 渲染在旧格位）
+                            // §9.26：平滑按真实 dt 收敛（α=1-exp(-dt/τ)）——离线单测必须同步给
+                            // dt（0.4 拍×1.5×0.5s/拍=0.3s，大 dt 下 α≈1 即 targets），否则 α=0
+                            // 冻结渲染位、「推进应移动」误报
                             tempo.dBeat = SnakeGame.beatsPerCell * 1.5
                             tempo.beat = SnakeGame.beatsPerCell * 1.5
+                            tempo.dt = SnakeGame.beatsPerCell * 1.5 * 0.5
                             let p1 = SnakeGame.step(10, tempo, st, &ground)
                             let d = hypot(p1[0].pos.x - p0[0].pos.x, p1[0].pos.y - p0[0].pos.y)
                             assert(d > 10, "推进 1 格蛇头应移动（Δ=\(d)）")
                             print("  [diag] snake: n=10 headΔ=\(String(format: "%.1f", d)) visible=\(visible)")
+                        }
+
+                        // §9.25 俄罗斯方块：注册 + step 产出 + 重力推进落子（离线单测）
+                        assert(DanceModes.resolve("tetris").key == "tetris", "俄罗斯方块模式未注册")
+                        do {
+                            var ground: DanceModes.GroundAnchor? = nil
+                            let st = DanceStageGeometry(w: 2560, h: 1440)
+                            var tempo = DanceTempo()
+                            let p0 = TetrisGame.step(20, tempo, st, &ground)
+                            assert(p0.count == 20, "方块姿势数 \(p0.count)/20")
+                            assert(ground == nil, "方块不应产出接触阴影")
+                            let visible = p0.filter { $0.alpha > 0.5 }.count
+                            assert(visible == 4, "活动块应 4 格可见，实际 \(visible)")
+                            // 推进 1.5 拍：重力/AI 至少动一格（比较第一个**可见**姿势——
+                            // poses 下标=令牌=视图序，未用视图恒在棋盘中心隐藏不动）
+                            tempo.dBeat = 1.5
+                            tempo.beat = 1.5
+                            let p1 = TetrisGame.step(20, tempo, st, &ground)
+                            guard let i0 = p0.firstIndex(where: { $0.alpha > 0.5 }),
+                                  let j0 = p1.firstIndex(where: { $0.alpha > 0.5 }) else {
+                                fatalError("方块应有可见活动块")
+                            }
+                            let d = hypot(p1[j0].pos.x - p0[i0].pos.x, p1[j0].pos.y - p0[i0].pos.y)
+                            assert(d > 10, "推进 1 拍活动块应移动（Δ=\(d)）")
+                            // 推进 40×2 拍：AI 应持续落子堆积
+                            tempo.dBeat = 2.0; tempo.beat = 2.0
+                            for _ in 0..<40 { _ = TetrisGame.step(20, tempo, st, &ground) }
+                            print("  [diag] tetris: \(TetrisGame.debugSummary)")
                         }
 
                         tidy.toggleTidy()

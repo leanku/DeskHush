@@ -68,8 +68,10 @@ enum DanceModes {
         m["wave"] = DanceModeDef(key: "wave", usesHomes: true, step: waveStep)
         m["popping"] = DanceModeDef(key: "popping", usesHomes: true, step: poppingStep)
         m["flash"] = DanceModeDef(key: "flash", usesHomes: false, step: flashStep)
-        // §9.6：有状态游戏模式（呈现 game 专用，knownKeys 不含——舞动作下拉过滤不外露，v2 再做游戏选择）
+        // §9.6：有状态游戏模式（呈现 game 专用，knownKeys 不含——舞动作下拉过滤不外露）
+        // §9.25：游戏选择下拉（desktopGameMode）在 snake/tetris 间切换
         m["snake"] = DanceModeDef(key: "snake", usesHomes: false, step: snakeStep)
+        m["tetris"] = DanceModeDef(key: "tetris", usesHomes: false, step: tetrisStep)
         return m
     }()
 
@@ -84,6 +86,11 @@ enum DanceModes {
     /// 贪吃蛇（§9.6）：SnakeGame 持状态，tick 按 dBeat 推进；无接触阴影、不吃 amp。
     private static func snakeStep(_ n: Int, _ t: DanceTempo, _ homes: [CGPoint]?, _ st: DanceStageGeometry, _ amp: Double, _ ground: inout GroundAnchor?) -> [DancePose] {
         SnakeGame.step(n, t, st, &ground)
+    }
+
+    /// 俄罗斯方块（§9.25）：TetrisGame 持状态；无接触阴影、不吃 amp（同 snake 例外）。
+    private static func tetrisStep(_ n: Int, _ t: DanceTempo, _ homes: [CGPoint]?, _ st: DanceStageGeometry, _ amp: Double, _ ground: inout GroundAnchor?) -> [DancePose] {
+        TetrisGame.step(n, t, st, &ground)
     }
 
     // ---- 列队：图标沿椭圆轨道绕舞台行进（跟队间距一致），重拍整体弹一下 ----
@@ -583,6 +590,7 @@ final class DanceEngine {
     private var lastSignature = ""
     private var lastModeKey = ""
     private var lastTickPose: [DancePose] = []
+    private var homesBuffer: [CGPoint] = []   // §9.20 M1：usesHomes 模式 home 坐标复用缓冲
 
     /// 调试导出：最近一帧姿势（位置/缩放/透明度），--dance-dump 用
     var debugPoses: [(x: CGFloat, y: CGFloat, scale: Double, alpha: Double)] {
@@ -648,7 +656,7 @@ final class DanceEngine {
 
     /// 自检/诊断：引擎内部状态快照
     var debugState: String {
-        "visible=\(visible) occluded=\(occluded) loop=\(loopRunning) ticker=\(ticker != nil) " +
+        "visible=\(visible) occluded=\(occluded) loop=\(loopRunning) ticker=\(ticker != nil) link=\(displayLink != nil) " +
         "entrance=\(entranceStart >= 0) mode=\(mode.key) sig#\(lastSignature.count) " +
         "cells#\(layoutProvider()?.visibleCells.count ?? -1)"
     }
@@ -741,11 +749,15 @@ final class DanceEngine {
         updateSnakeInput()
     }
 
-    /// §9.6：键盘监听生命周期——仅「snake 模式 + 自己玩 + 跑帧可见」挂监听（幂等，其余一律摘除）
+    /// §9.6：键盘监听生命周期——「snake+自己玩 / tetris（键盘随时接管 §9.25）+ 跑帧可见」挂监听
+    /// （幂等，其余一律摘除）
     private func updateSnakeInput() {
-        SnakeKeys.setActive(mode.key == "snake"
-            && SettingsCenter.shared.schema.desktopSnakePlay == "human"
-            && loopRunning && visible && !DanceSession.paused)
+        let s = SettingsCenter.shared.schema
+        let want = (mode.key == "snake" && s.desktopSnakePlay == "human"
+                    || mode.key == "tetris")
+            && loopRunning && visible && !DanceSession.paused
+        SnakeKeys.setActive(mode.key == "snake" && want)
+        TetrisKeys.setActive(mode.key == "tetris" && want)
     }
 
     /// §9.6：自己玩拖动转向是否生效（DesktopShelfView hitTest/拖动用）
@@ -761,32 +773,28 @@ final class DanceEngine {
         // 入场中途暂停（tech-design §9.3）：直接定格到成形人形——散布中途态不该驻留
         if entranceStart >= 0 { entranceStart = -1 }
         SnakeKeys.setActive(false)   // §9.6：暂停即摘键盘监听
-        if !loopRunning {
-            if cleared {
-                applyHome()   // 还原态 + 暂停：保持图标隐藏，不写姿势
-                return
-            }
-            if layoutProvider() != nil {
-                let tempo = beatClock.advance(0)
-                writePoses(tempo)
-            }
-            return
-        }
+        TetrisKeys.setActive(false)  // §9.25：暂停即摘方块键盘监听
+        // §9.22：暂停必须停帧驱动——tick 无 paused 门控时 link 存活时钟会继续走（暂停失效）
         loopRunning = false
-        ticker?.invalidate(); ticker = nil
-        if layoutProvider() != nil {
+        stopFrameDriver()
+        if cleared {
+            applyHome()   // 还原态 + 暂停：保持图标隐藏，不写姿势
+        } else if layoutProvider() != nil {
             writePoses(beatClock.advance(0))   // 定格成形姿势（不再驻留入场中途帧）
         }
     }
 
-    /// 彻底停机（切回静态排列）：停计时器 + 复位格子变换/透明度并移除阴影层。
+    /// 彻底停机（切回静态排列）：停帧驱动 + 复位格子变换/透明度并移除阴影层。
+    /// §9.22：必须停 CVDisplayLink（§9.20 M1 引入后此处只清了 Timer 兜底）——
+    /// link 存活则 tick 每帧继续 writePoses + enterDancePose，静态格子被重新拉回舞姿，
+    /// 标签也按静态意愿（prefHidden=false）常显——「切静态仍舞动/标签开关错乱」根因。
     func deactivate() {
         visible = false
-        ticker?.invalidate(); ticker = nil
+        stopFrameDriver()
         occlusionTimer?.invalidate(); occlusionTimer = nil
-        ticker = nil
         loopRunning = false
         SnakeKeys.setActive(false)   // §9.6：清场即摘键盘监听
+        TetrisKeys.setActive(false)  // §9.25：清场即摘方块键盘监听
         entranceStart = -1
         cleared = false
         lastS = []; lastR = []; lastX = []; lastY = []; lastZ = []
@@ -811,19 +819,51 @@ final class DanceEngine {
         CATransaction.commit()
     }
 
+    /// §9.20 M1：vsync 驱动（CVDisplayLink）。120Hz Timer 每秒强唤醒主线程 120 次（非 vsync
+    /// 对齐，CPU/电池开销最大项）；改由合成器帧回调驱动（60Hz 屏 = 60 次回调），回调线程
+    /// hop 主队列执行 tick（tick 触碰视图/图层，必须主线程）。
+    private var displayLink: CVDisplayLink?
+
+    private func startFrameDriver() {
+        ticker?.invalidate(); ticker = nil
+        guard displayLink == nil else { return }
+        var link: CVDisplayLink?
+        guard CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess, let link else {
+            // 兜底：60Hz Timer（原 120Hz 无 vsync 对齐意义）
+            ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                self?.tick()
+            }
+            return
+        }
+        CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, ctx -> CVReturn in
+            guard let ctx else { return kCVReturnSuccess }
+            let engine = Unmanaged<DanceEngine>.fromOpaque(ctx).takeUnretainedValue()
+            // §9.20 M1：hop 主线程用 RunLoop.perform 而非 DispatchQueue.main.async——
+            // tick 触碰视图/图层必须主线程；且自检框架（--self-test 手动 RunLoop.run）
+            // 只服务 RunLoop 源不服务主队列块（§9.14 同款坑），perform 两边都兼容
+            RunLoop.main.perform { engine.tick() }
+            return kCVReturnSuccess
+        }, Unmanaged.passUnretained(self).toOpaque())
+        CVDisplayLinkStart(link)
+        displayLink = link
+    }
+
+    private func stopFrameDriver() {
+        if let link = displayLink { CVDisplayLinkStop(link) }
+        displayLink = nil
+        ticker?.invalidate(); ticker = nil
+    }
+
     private func startLoop() {
         guard !loopRunning else { return }
         loopRunning = true
-        ticker?.invalidate()
-        ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            self?.tick()
-        }
+        startFrameDriver()
     }
 
     private func stopLoop() {
         guard loopRunning else { return }
         loopRunning = false
-        ticker?.invalidate(); ticker = nil
+        stopFrameDriver()
         SnakeKeys.setActive(false)   // §9.6：停帧即摘键盘监听
         // §9.9：启动台遮挡「定格不归位」——归位网格会被面板 0.18s 淡入透出（Windows 背景不透明无此问题）；
         // 他应用全屏遮挡仍归位网格（Windows 语义保留）
@@ -835,6 +875,9 @@ final class DanceEngine {
     }
 
     private func tick() {
+        // §9.22：运行态门控兜底——帧驱动漏停（§9.20 M1 deactivate 漏停 link 的教训）时
+        // tick 不再越权写姿势；暂停/遮挡/下屏语义由 updateLoop 统一裁决
+        guard loopRunning, visible, !DanceSession.paused else { return }
         guard let layout = layoutProvider(), !layout.visibleCells.isEmpty else { return }
         let now = CACurrentMediaTime()
         let dt = lastTick == 0 ? 0 : min(now - lastTick, 0.1)   // 首帧/长卡顿钳制
@@ -880,6 +923,10 @@ final class DanceEngine {
     /// 把当前拍姿势写入格子（帧体；暂停中恢复亦用——advance(0) 定格，不推进节拍）。
     private func writePoses(_ tempo: DanceTempo) {
         guard let layout = layoutProvider() else { return }
+        // §9.23：层树未就绪（重建后首个 vsync 抢在 AppKit 给新 GridView 建层之前）时
+        // ensureShadows 会静默早退 → shadows.count=0 → 拼形分支 `1..<shadows.count`
+        // Range 崩溃（12-12 三份崩溃日志 +7492 反汇编实锤）。跳过本帧，等层就绪自然恢复。
+        guard layout.layer != nil else { return }
         let cells = layout.visibleCells
         guard !cells.isEmpty else { return }
         // 格子数变化 → 重建防抖/z 序缓存（applyHome/deactivate 清空后首帧必走此路；
@@ -896,7 +943,13 @@ final class DanceEngine {
         let amp = max(0.5, min(2.0, schema.desktopDanceAmplitude))
         let size = CGFloat(max(0.5, min(2.0, schema.desktopDanceIconSize)))
         let st = DanceStageGeometry(w: layout.bounds.width, h: layout.bounds.height)
-        let homes = cells.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
+        // §9.20 M1：home 缓冲复用（逐帧 map 新数组 → 固定缓冲就地写；仅 usesHomes 模式才填）
+        var homes: [CGPoint] = []
+        if mode.usesHomes {
+            if homesBuffer.count != cells.count { homesBuffer = Array(repeating: .zero, count: cells.count) }
+            for i in cells.indices { homesBuffer[i] = CGPoint(x: cells[i].frame.midX, y: cells[i].frame.midY) }
+            homes = homesBuffer
+        }
         var ground: DanceModes.GroundAnchor? = nil
         var poses = mode.step(cells.count, tempo, mode.usesHomes ? homes : nil, st, amp, &ground)
 
@@ -915,7 +968,7 @@ final class DanceEngine {
         // flash 拼形例外：位置是骨架本身，幅度已在 Flash 内作用于步距/下蹲/倾斜。
         // §9.15：贪吃蛇同例外（对齐 Windows——DanceModes.Amp 只进编舞函数，游戏不吃 amp；
         // snake usesHomes=false 锚=舞台中心，post-hoc 放大会拉伸蛇骨架）
-        if mode.key != "flash" && mode.key != "snake" {
+        if mode.key != "flash" && mode.key != "snake" && mode.key != "tetris" {
             let cx = st.w / 2, cy = st.h / 2
             for i in 0..<poses.count {
                 let anchor = mode.usesHomes && i < homes.count ? homes[i] : CGPoint(x: cx, y: cy)
@@ -1001,8 +1054,9 @@ final class DanceEngine {
             }
             let alpha = Float(p.alpha)
             if abs(alpha - 1) > 0.001 || cell.layer?.opacity != 1 { cell.layer?.opacity = alpha }
-            // 深度遮挡：拼形用编舞段 z，其余按屏幕 y 排——变化才写
-            let z = isFigure ? p.z : Int(p.pos.y)
+            // 深度遮挡：拼形用编舞段 z，其余按屏幕 y 排（§9.27 贪吃蛇吞咽滑行用 p.z=500 置顶——
+            // 鼓包贴着蛇身滑过时压住身体图标；其余模式 z 恒 0 无行为变化）
+            let z = isFigure ? p.z : Int(p.pos.y) + p.z
             if i < lastZ.count, lastZ[i] != z {
                 lastZ[i] = z
                 cell.layer?.zPosition = CGFloat(1000 + z)
@@ -1023,7 +1077,9 @@ final class DanceEngine {
             let bw = CGFloat(GridView.Const.cellWidth) * size
             setShadow(0, g.0, g.1, min(max(g.2 / max(bw, 1), 0.2), 3),
                       Const.shadowOpacity * Float(1 - 0.5 * g.3))
-            for i in 1..<shadows.count { setShadow(i, -9999, -9999, 0.001, 0) }
+            if shadows.count > 1 {   // §9.23：count=0/1 时 1..<count 越界崩溃（见函数头防线注释）
+                for i in 1..<shadows.count { setShadow(i, -9999, -9999, 0.001, 0) }
+            }
         }
         CATransaction.commit()
         lastTickPose = poses

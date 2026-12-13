@@ -41,19 +41,21 @@ let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, b
                     space: CGColorSpace(name: CGColorSpace.sRGB)!,
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
 ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
-let inset = CGFloat(100)          // (1024-824)/2，Apple 图标网格边距
-let rect = CGRect(x: inset, y: inset, width: 824, height: 824)
-ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 185, cornerHeight: 185, transform: nil))
-ctx.clip()
 ctx.interpolationQuality = .high
-// §9.10 A1（用户选定）：格子图案不填满 squircle，内缩到 78% 居中留呼吸边
-let tile = CGFloat(824) * 0.78
-let pad = (CGFloat(size) - tile) / 2
-ctx.draw(cg, in: CGRect(x: pad, y: pad, width: tile, height: tile))
+// §9.24（用户实测反馈）：Dock 图标视觉偏小。根因是三重内缩叠加——824 squircle 画布
+// ×0.78 格子内缩 ×logo.png 自身边距（实测内容 bbox 只占源图 78.4%），最终内容仅占
+// 画布 49%（Apple 模板约 80%，非方圆角图形类惯例 72~78%）。
+// logo 是透明底格子图形（无底板，squircle 裁剪形同虚设），直接按内容占比绘制：
+// 目标内容 75% 画布 = 768px；logo.png 自身边距系数 0.784（实测内容 bbox 504 / 旧绘制
+// 边长 643）→ 绘制边长 = 768 / 0.784 ≈ 980，居中，无裁剪。
+let logoContentFrac: CGFloat = 0.784
+let draw = 768 / logoContentFrac        // ≈ 980
+let pad = (CGFloat(size) - draw) / 2
+ctx.draw(cg, in: CGRect(x: pad, y: pad, width: draw, height: draw))
 let png = NSBitmapImageRep(cgImage: ctx.makeImage()!)
     .representation(using: .png, properties: [:])!
 try! png.write(to: URL(fileURLWithPath: outPath))
-print("icns 源图已生成（内缩+圆角）：\(outPath)")
+print("icns 源图已生成（内容占比目标 75%）：\(outPath)")
 SWIFT
 swift build/make-icns.swift
 SRC=build/icon-padded-1024.png
@@ -92,6 +94,22 @@ PLIST
 
 cp .build/release/DeskHush "$APP/Contents/MacOS/DeskHush"
 cp -R .build/release/DeskHush_DeskHush.bundle "$APP/Contents/Resources/"
+
+# —— 裸二进制 Dock 图标（§9.22，2026-12-12）——
+# 无 bundle 进程的 Dock 瓦片显示的是文件本身的图标（运行期 applicationIconImage 对
+# 裸二进制不可靠，§9.9 两次复测失败）；给可执行文件挂自定义文件图标
+# （resource fork 'icns' 资源 + kHasCustomIcon 标志）后瓦片即显示 logo。
+# 先清旧 resource fork 保证幂等（Rez -a 是追加语义，重复构建会堆积重复资源）。
+BAKE_RSRC=build/DeskHush-icon.rsrc
+{
+    echo "data 'icns' (-16455) {"
+    xxd -p "$APP/Contents/Resources/AppIcon.icns" | tr -d '\n' | fold -w 256 | sed 's/^\(.*\)$/    $"\1"/'
+    echo "};"
+} > "$BAKE_RSRC"
+xattr -d com.apple.ResourceFork build/DeskHush 2>/dev/null || true
+Rez -a "$BAKE_RSRC" -o build/DeskHush
+SetFile -a C build/DeskHush
+rm -f "$BAKE_RSRC"
 
 # ad-hoc 签名（本地运行免 Gatekeeper；新 TCC 身份首次启动需重新授权屏幕录制）
 codesign --force --deep -s - "$APP" 2>/dev/null || echo "codesign 跳过（无签名工具）"

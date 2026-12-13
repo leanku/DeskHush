@@ -6,6 +6,20 @@ import Carbon.HIToolbox
 // 对应 PRD §7 设置面板、tech-design「配置 schema」：UserDefaults + Codable schema（schemaVersion）
 // + 即改即存即生效（Notification 分发）。设置窗口 UI 也在本文件（一个模块一个文件）。
 
+/// §9.23 显式偏好域：裸二进制没有 bundle id，UserDefaults.standard 会回落到**进程名域**
+/// （DeskHush ≠ .app 的 com.leanku.DeskHush），两个入口各存一份设置互不可见（实测踩坑：
+/// 裸二进制域里积了 game/48 的探针残留，用户在 .app 里配的值对裸二进制完全不生效）。
+/// 统一显式 suite（= .app bundle id 同名 plist），双入口共享同一份设置；
+/// suite 与 .app 的 standard 域落盘同文件，.app 行为不变。
+enum AppDefaults {
+    /// 显式 suite（= .app bundle id 同名 plist），双入口共享同一份设置。
+    /// §9.29：suite 初始化失败时回落 standard——UserDefaults(suiteName:) 理论上只对
+    /// 空名返回 nil，但 12-12 用户实机两次启动期崩溃实锤过瞬时 nil（cfprefd 未就绪/
+    /// 异常态），强解包会把瞬时故障放大成「每次启动必崩」死循环；回落 standard 的
+    /// 代价仅是极端瞬间读到旧域数据，可接受。
+    static let standard = UserDefaults(suiteName: "com.leanku.DeskHush") ?? .standard
+}
+
 // MARK: 类型定义
 
 enum DisplayMode: String, Codable, CaseIterable {
@@ -163,6 +177,7 @@ struct SettingsSchema: Codable {
     var desktopDanceIconSize: Double = 1.0       // 跳舞图标大小倍率 0.5~2.0
     var desktopDanceIconCount: Int = 48          // 跳舞图标个数上限 0=全部（§9.4：默认对齐 DesktopDance 48）
     var desktopSnakePlay: String = "ai"          // 贪吃蛇操作方式（§9.6，仅 game 呈现）：ai=AI 演示 / human=自己玩
+    var desktopGameMode: String = "snake"        // 游戏选择（§9.25，仅 game 呈现）：snake 贪吃蛇 / tetris 俄罗斯方块
     var interfaceLanguage: InterfaceLanguage = .system
 
     // 启动台 · 内容
@@ -212,6 +227,7 @@ extension SettingsSchema {
         desktopDanceIconSize = try c.decodeIfPresent(Double.self, forKey: .desktopDanceIconSize) ?? desktopDanceIconSize
         desktopDanceIconCount = try c.decodeIfPresent(Int.self, forKey: .desktopDanceIconCount) ?? desktopDanceIconCount
         desktopSnakePlay = try c.decodeIfPresent(String.self, forKey: .desktopSnakePlay) ?? desktopSnakePlay
+        desktopGameMode = try c.decodeIfPresent(String.self, forKey: .desktopGameMode) ?? desktopGameMode
         interfaceLanguage = try c.decodeIfPresent(InterfaceLanguage.self, forKey: .interfaceLanguage) ?? interfaceLanguage
         displayMode = try c.decodeIfPresent(DisplayMode.self, forKey: .displayMode) ?? displayMode
         layoutMode = try c.decodeIfPresent(LayoutModeOption.self, forKey: .layoutMode) ?? layoutMode
@@ -239,7 +255,7 @@ final class SettingsCenter {
 
     private(set) var schema: SettingsSchema
 
-    private let defaults = UserDefaults.standard
+    private let defaults = AppDefaults.standard
     private static let storageKey = "settings"
     private static let legacyHiddenKey = "hiddenKeys"   // M1 直存 UserDefaults 的隐藏列表，首次启动迁移
 
@@ -806,7 +822,7 @@ final class SettingsWindowController: NSWindowController {
             separator(),
             fieldRow("联系", value: "leanku@hotmail.com"),
             separator(),
-            fieldRow("许可", value: "MIT License"),
+            fieldRow("许可", value: "PolyForm Noncommercial 1.0.0"),
             separator(),
             copyright,
         ], into: container)
@@ -904,6 +920,12 @@ final class SettingsWindowController: NSWindowController {
             selectedIndex: s.desktopSnakePlay == "human" ? 1 : 0,
             action: #selector(snakePlayChanged(_:))
         )
+        // §9.25：游戏选择下拉（v2 口子正式落地；仅游戏呈现时显示）
+        let gameMode = popup(
+            options: [("贪吃蛇", true), ("俄罗斯方块", true)],
+            selectedIndex: ["snake", "tetris"].firstIndex(of: s.desktopGameMode) ?? 0,
+            action: #selector(gameModeChanged(_:))
+        )
         // §9.5：滑杆右侧数值标签——只看进度条读不出当前值（0=全部 特殊态更无法识别）
         func danceSlider(_ value: Double, _ min: Double, _ max: Double, _ action: Selector, key: String, integer: Bool = false) -> NSView {
             let sl = NSSlider(value: value, minValue: min, maxValue: max, target: self, action: action)
@@ -921,7 +943,7 @@ final class SettingsWindowController: NSWindowController {
         let speed = danceSlider(s.desktopDanceSpeed, 0.5, 2.0, #selector(danceSpeedChanged(_:)), key: "speed")
         let danceIconSize = danceSlider(s.desktopDanceIconSize, 0.5, 2.0, #selector(danceIconSizeChanged(_:)), key: "iconSize")
         let danceIconCount = danceSlider(Double(s.desktopDanceIconCount), 0, 96, #selector(danceIconCountChanged(_:)), key: "iconCount", integer: true)
-        let pause = NSButton(title: DanceSession.paused ? "继续舞步" : "暂停舞步", target: self, action: #selector(dancePauseClicked(_:)))
+        let pause = NSButton(title: DanceSession.paused ? "继续" : "暂停", target: self, action: #selector(dancePauseClicked(_:)))
         pause.bezelStyle = .rounded
         let restore = NSButton(title: "还原", target: self, action: #selector(danceRestoreClicked(_:)))
         restore.bezelStyle = .rounded
@@ -948,6 +970,7 @@ final class SettingsWindowController: NSWindowController {
         ]
         rows += cascadeRow("layout", "桌面排列", shelfLayout)
         rows += cascadeRow("danceMode", "舞动作", danceMode)
+        rows += cascadeRow("gameMode", "游戏选择", gameMode)
         rows += cascadeRow("snakePlay", "操作方式", snakePlay)
         rows += cascadeRow("iconSize", "图标大小", danceIconSize)
         rows += cascadeRow("iconCount", "图标个数", danceIconCount)
@@ -980,9 +1003,14 @@ final class SettingsWindowController: NSWindowController {
         SettingsCenter.shared.update { $0.desktopSnakePlay = sender.indexOfSelectedItem == 1 ? "human" : "ai" }
     }
 
+    @objc private func gameModeChanged(_ sender: NSPopUpButton) {
+        let key = ["snake", "tetris"][sender.indexOfSelectedItem]
+        SettingsCenter.shared.update { $0.desktopGameMode = key }
+    }
+
     /// §9.7：级联对齐 Windows UpdateCascade——
     /// 静态排列 = 只显示排列；跳舞 = 舞动作/幅度/速度/图标大小/个数/控制；
-    /// 游戏 = 操作方式/速度/图标大小/个数/控制（隐藏舞动作与幅度）
+    /// 游戏 = 游戏选择/操作方式/速度/图标大小/个数/控制（隐藏舞动作与幅度）
     private func updateCascadeRows(presentation: String) {
         let isDance = presentation == "dance"
         let danceLike = isDance || presentation == "game"
@@ -993,6 +1021,7 @@ final class SettingsWindowController: NSWindowController {
         }
         setRow("layout", !danceLike)
         setRow("danceMode", isDance)
+        setRow("gameMode", presentation == "game")
         setRow("snakePlay", presentation == "game")
         setRow("iconSize", danceLike)
         setRow("iconCount", danceLike)
@@ -1038,7 +1067,7 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func dancePauseClicked(_ sender: NSButton) {
         DanceSession.paused.toggle()
-        sender.title = DanceSession.paused ? "继续舞步" : "暂停舞步"
+        sender.title = DanceSession.paused ? "继续" : "暂停"
         // 各屏引擎实时读取 paused（1s 遮挡轮询兜底），广播设置变更让引擎即时响应
         NotificationCenter.default.post(name: SettingsCenter.changedNotification, object: nil)
     }
@@ -1158,7 +1187,7 @@ final class SettingsWindowController: NSWindowController {
     @objc private func rescanClicked(_ sender: NSButton) {
         sender.isEnabled = false
         sender.title = "扫描中…"
-        AppIndex.load { [weak self] in
+        AppIndex.load(force: true) { [weak self] in   // §9.20 M3：手动重扫不受节流
             PanelController.shared.reloadGridPublic()
             sender.isEnabled = true
             sender.title = "重新扫描"

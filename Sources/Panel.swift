@@ -635,15 +635,18 @@ final class LauncherBackdropView: NSView {
     func load(for screen: NSScreen) {
         wantsLayer = true
         layer?.backgroundColor = NSColor(white: 0.05, alpha: 1).cgColor
-        // 先显示最近一次壁纸缓存（毫秒级），消除呼出黑屏等待；截图刷新后自动替换
+        // 先显示最近一次壁纸缓存（毫秒级），消除呼出黑屏等待
         if let cached = WallpaperProvider.cachedImage(for: screen) {
             lastSource = cached
             renderBlurred(cached)
-        }
-        WallpaperProvider.image(for: screen) { [weak self] img in
-            guard let self, self.window != nil, let img else { return }
-            self.lastSource = img
-            self.renderBlurred(img)
+        } else {
+            // §9.20 M2：缓存缺失（首次呼出/截屏权限后到）才后台补截——壁纸刷新已事件化
+            // （换壁纸通知 + 动态壁纸轮询），缓存常新，呼出路径不再每次全屏重截
+            WallpaperProvider.image(for: screen) { [weak self] img in
+                guard let self, self.window != nil, let img else { return }
+                self.lastSource = img
+                self.renderBlurred(img)
+            }
         }
     }
 

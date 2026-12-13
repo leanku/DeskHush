@@ -107,6 +107,11 @@ final class GridView: NSView, LauncherLayout {
         static let trackpadThreshold: CGFloat = 40   // 触控板精确 delta 的翻页阈值
         static let wheelThreshold: CGFloat = 5       // 普通鼠标滚轮一格 delta 很小，一格 = 翻一页
         static let dragThreshold: CGFloat = 40
+        // §9.22 跟手翻页（方案 B，用户选定）：页面跟手平移，松手按位移/速度吸附
+        static let pagingDeadzone: CGFloat = 3        // 死区（防点击抖动触发跟手）
+        static let pagingFlipRatio: CGFloat = 0.22    // 松手翻页位移阈值（屏宽 22%）
+        static let pagingRubber: CGFloat = 0.35       // 首/末页越界橡皮筋阻尼
+        static let pagingFlickDelta: CGFloat = 18     // 末次事件 |deltaX| 超此值 = 快扫翻页
         static let flipDuration: TimeInterval = 0.3
         static let flipOffset: CGFloat = 60      // 新页滑入位移
         // 拖拽排序（PRD §4.1）
@@ -395,9 +400,15 @@ final class GridView: NSView, LauncherLayout {
     private func layoutDots() {
         guard let container = dotsContainer else { return }
         let width = CGFloat(pageCount - 1) * Const.dotPitch + Const.dotHitSize
+        // §9.23：桌面语境圆点原本贴屏幕底缘（24pt），正好压在 Dock 高度带里被挡住（用户实测看不到）。
+        // 抬到 Dock 上沿之上；启动台窗口背景自带压暗，维持原 margin。
+        var bottom = Const.dotsBottomMargin
+        if context == .desktop, let screen = window?.screen ?? NSScreen.main {
+            bottom += max(0, screen.visibleFrame.minY - screen.frame.minY)   // Dock 占用的底部高度
+        }
         container.frame = NSRect(
             x: (bounds.width - width) / 2,
-            y: bounds.height - Const.dotsBottomMargin - Const.dotHitSize,
+            y: bounds.height - bottom - Const.dotHitSize,
             width: width, height: Const.dotHitSize
         )
     }
@@ -418,6 +429,14 @@ final class GridView: NSView, LauncherLayout {
     private var reorderTimer: Timer?
     private var lastScrollAt: TimeInterval = 0
 
+    // §9.22 跟手翻页状态
+    private var pagingDragActive = false
+    private var pagingBase: [NSRect] = []     // 拖动开始时各格落定 frame（每事件以此+偏移重写，不累乘）
+    private var pagingOffset: CGFloat = 0     // 手指累计水平位移（右为正）
+    private var pagingNeighbor = -1           // 拖动中露出的邻页（首/末页越界 = -1）
+    private var pagingLastDelta: CGFloat = 0  // 末次事件 deltaX（快扫判定）
+    private var pagingGeneration = 0          // 松手动画代次（中途 mouseDown 作废旧收尾）
+
     // 重排状态
     private var reordering = false
     private var draggedIndex: Int?
@@ -430,6 +449,9 @@ final class GridView: NSView, LauncherLayout {
         pressPoint = p
         dragAccum = 0
         didDrag = false
+        pagingDragActive = false
+        pagingOffset = 0
+        pagingLastDelta = 0
         if pressEntry != nil {
             startReorderTimer()
         }
@@ -441,23 +463,126 @@ final class GridView: NSView, LauncherLayout {
             return
         }
         let p = convert(event.locationInWindow, from: nil)
-        guard metrics.pagingEnabled else {
+        guard metrics.pagingEnabled, pageCount > 1 else {
             pressPoint = p   // 桌面层无翻页：只跟随拖起位置（350ms 后以此处为拖起位置）
             return
         }
+        // §9.22 方案 B（用户选定）：页面内容跟手平移，松手按位移/速度吸附——
+        // 对齐原生启动台；替换原「40pt 翻一页、一次拖动连翻」的滑变逻辑
         dragAccum += event.deltaX
-        if abs(dragAccum) > Const.dragThreshold {
-            didDrag = true
-            cancelReorderTimer()
-            flipPage(dragAccum < 0 ? 1 : -1)
-            dragAccum = 0
+        pagingOffset = dragAccum
+        pagingLastDelta = event.deltaX
+        if abs(dragAccum) > Const.pagingDeadzone {
+            beginPagingDragIfNeeded()
+            applyPagingDrag()
         } else {
             pressPoint = p   // 缓慢移动时跟随，350ms 后以此处为拖起位置
         }
     }
 
+    /// 跟手翻页首拍：捕获落定 frame 基准 + 取消重排计时
+    private func beginPagingDragIfNeeded() {
+        guard !pagingDragActive else { return }
+        pagingDragActive = true
+        didDrag = true
+        cancelReorderTimer()
+        pagingBase = cells.map { $0.frame }
+    }
+
+    /// 每次拖动事件：当前页 + 邻页格子重写为 基准frame+偏移（越界橡皮筋阻尼）
+    private func applyPagingDrag() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let w = bounds.width
+        let dir: Int = pagingOffset < 0 ? 1 : -1
+        let nb = pageIndex + dir
+        let outOfRange = nb < 0 || nb >= pageCount
+        let off = outOfRange ? pagingOffset * Const.pagingRubber : pagingOffset
+        pagingNeighbor = outOfRange ? -1 : nb
+        for (i, cell) in cells.enumerated() {
+            let page = i / pageCapacity
+            if page == pageIndex || page == pagingNeighbor {
+                if cell.isHidden { cell.isHidden = false }
+                cell.alphaValue = 1
+                cell.frame = pagingBase[i].offsetBy(dx: off, dy: 0)
+            }
+        }
+        CATransaction.commit()
+    }
+
+    /// 松手吸附：位移超阈值或快扫 → 翻页（格子滑回落定位，旧页滑出淡出）；
+    /// 否则弹回（邻页滑出淡出）。收尾恢复分页隐藏态。
+    private func finishPagingDrag() {
+        let w = bounds.width
+        let off = pagingOffset
+        let dir: Int = off < 0 ? 1 : -1
+        let nb = pageIndex + dir
+        let flick = abs(pagingLastDelta) > Const.pagingFlickDelta && abs(off) > 10
+        let shouldFlip = nb >= 0 && nb < pageCount
+            && (abs(off) > w * Const.pagingFlipRatio || flick)
+        pagingDragActive = false
+        dragAccum = 0
+        pagingOffset = 0
+        pagingGeneration += 1
+        let gen = pagingGeneration
+
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0.26
+        NSAnimationContext.current.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        if shouldFlip {
+            let old = pageIndex
+            pageIndex = nb
+            // 选中项迁移 + 圆点（复刻 setPage 模型侧，动画由本函数接管）
+            if let idx = selectedIndex {
+                let pageStart = nb * pageCapacity
+                let pageEnd = min(entries.count, pageStart + pageCapacity)
+                if !(pageStart..<pageEnd).contains(idx) {
+                    selectedIndex = min(pageStart, entries.count - 1)
+                }
+            }
+            for (i, cell) in cells.enumerated() {
+                let page = i / pageCapacity
+                let base = pagingBase[i]
+                if page == nb {
+                    cell.animator().setFrameOrigin(base.origin)   // 从当前位移滑回落定位
+                } else if page == old {
+                    cell.animator().setFrameOrigin(
+                        NSPoint(x: base.origin.x + CGFloat(dir) * w * 0.4, y: base.origin.y))
+                    cell.animator().alphaValue = 0
+                }
+            }
+            for (i, dot) in dotViews.enumerated() { dot.setActive(i == pageIndex) }
+        } else {
+            let exitX = (pagingNeighbor > pageIndex ? w : -w) * 0.4
+            for (i, cell) in cells.enumerated() {
+                let page = i / pageCapacity
+                let base = pagingBase[i]
+                if page == pagingNeighbor {
+                    cell.animator().setFrameOrigin(
+                        NSPoint(x: base.origin.x + exitX, y: base.origin.y))
+                    cell.animator().alphaValue = 0
+                } else {
+                    cell.animator().setFrameOrigin(base.origin)
+                }
+            }
+        }
+        NSAnimationContext.endGrouping()
+        // 收尾：恢复分页隐藏态与透明度（代次校验防旧动画收尾覆盖新一轮拖动）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+            guard let self, self.pagingGeneration == gen else { return }
+            self.applyPageStates()
+            self.cells.forEach { $0.alphaValue = 1 }
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
         cancelReorderTimer()
+        if pagingDragActive {
+            finishPagingDrag()
+            pressEntry = nil
+            pressPoint = nil
+            return
+        }
         if reordering {
             finishReorder()
             pressEntry = nil
@@ -660,6 +785,14 @@ final class DotView: NSView {
         let visual = GridView.Const.dotSize
         dot.frame = NSRect(x: (hit - visual) / 2, y: (hit - visual) / 2, width: visual, height: visual)
         dot.cornerRadius = visual / 2
+        // §9.23：白点直接铺在壁纸上，浅色壁纸（本机 12-12 实拍）几乎不可见——
+        // 加暗色细描边光晕，深浅壁纸都保持对比（启动台压暗背景上亦不突兀）
+        dot.borderColor = NSColor.black.withAlphaComponent(0.45).cgColor
+        dot.borderWidth = 1
+        dot.shadowColor = NSColor.black.cgColor
+        dot.shadowOpacity = 0.55
+        dot.shadowRadius = 2
+        dot.shadowOffset = .zero
         layer?.addSublayer(dot)
         setActive(false)
     }
@@ -814,6 +947,11 @@ final class GridCell: NSView, DanceCellProtocol {
     /// §9.15 诊断/自检：舞姿标签层（跟随图标）
     var dancePoseLabelLayer: CALayer { poseLabelLayer }
 
+    /// §9.22 诊断：舞姿/标签单格状态快照（--present-probe 用）
+    var danceCellDebugInfo: String {
+        "poseActive=\(dancePoseActive) prefHidden=\(labelPreferredHidden) poseLabelHidden=\(poseLabelLayer.isHidden) viewLabelHidden=\(label.isHidden) viewHidden=\(isHidden) inWindow=\(window != nil)"
+    }
+
     /// 进入舞姿态：poseLayer 接管图标视觉，iconView 隐藏（幂等）
     func enterDancePose() {
         // §9.13：NSView label 每帧强制隐藏（home 位不裸露）——layoutCells 复用刷新会重调
@@ -822,6 +960,16 @@ final class GridCell: NSView, DanceCellProtocol {
         label.isHidden = true
         if dancePoseActive { return }
         dancePoseActive = true
+        // §9.29：position 基准只在进入舞姿态时定一次（cell 中心）；此后 position 由引擎
+        // 独占逐帧写（= P − O）。此前 syncPoseContent 每次重入都把 position 拉回中心——
+        // 跑动中被下一帧 tick 掩盖，暂停态下任何 refresh（update→refreshContent）都会把
+        // 全部图标重置回网格 home，而引擎 writePoses 因防抖（姿势未变）跳过不写，
+        // 网格排列就此驻留（用户实测「跳舞/游戏暂停时变成网格状排列」根因）。
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        poseLayer.bounds = NSRect(origin: .zero, size: iconView.frame.size)
+        poseLayer.position = danceIconCenter
+        CATransaction.commit()
         syncPoseContent()
         poseLayer.isHidden = false
         iconView.isHidden = true
@@ -840,14 +988,16 @@ final class GridCell: NSView, DanceCellProtocol {
         label.isHidden = labelPreferredHidden   // §9.13：按布局意愿恢复（布局关标签时不误显）
     }
 
-    /// 位图与几何同步：contents = 图标位图，bounds/position 对齐 iconView
+    /// 位图与几何同步：contents = 图标位图，bounds 对齐 iconView。
+    /// §9.29：不写 position——进入基准在 enterDancePose 定一次，此后引擎独占
+    /// （暂停态下 refreshContent/applyMetrics 重入若重置 position，图标会被拉回
+    /// 网格 home 且无 tick 纠正——「暂停变网格」根因，见 enterDancePose 注释）。
     private func syncPoseContent() {
         let icon = iconView.image
         if iconView.frame.size.width > 0 {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             poseLayer.bounds = NSRect(origin: .zero, size: iconView.frame.size)
-            poseLayer.position = danceIconCenter
             CATransaction.commit()
         }
         if icon !== poseContentIcon || poseLayer.contents == nil {

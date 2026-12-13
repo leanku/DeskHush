@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem?
     private var settingsObserver: NSObjectProtocol?
+    private var activateObserver: NSObjectProtocol?   // §9.32 单实例唤醒通知
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // §9.7：应用图标与 Windows 统一（裸二进制无 .app bundle，运行期设 Dock 图标）
@@ -31,6 +32,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.applyHotkeys()
             self?.statusItem?.isVisible = SettingsCenter.shared.schema.menuBarResident
             self?.rebuildStatusBarMenu()
+        }
+
+        // §9.32 单实例唤醒：第二实例 post 分布式通知 → toggle 启动台
+        // （与 Dock/托盘左键同语义；Windows 端对等 = Launcher 态 ExitLauncher(backToTidy) 否则 EnterLauncher）
+        activateObserver = DistributedNotificationCenter.default().addObserver(
+            forName: SingleInstance.activateName, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.toggleHush()
         }
 
         // 「默认收起」（PRD §7.1，默认开）：启动即收拢桌面。
@@ -229,11 +238,214 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        // 诊断：--switch-probe 呈现切换回归（§9.23 排查「网格→跳舞/游戏意外退出」）——
+        // 从静态网格起步（启动即强制 layout），依次切 dance → game，逐步打印引擎/格子状态。
+        // 复现用户实际路径：静态(全量格) → 跳舞(DanceIconCount 限额骤减) 的重建窗口。
+        // §9.24：设置域统一后探针写的就是用户真实域——进入前备份 presentation，退出前恢复。
+        if CommandLine.arguments.contains("--switch-probe") {
+            setbuf(stdout, nil)
+            let savedPresentation = SettingsCenter.shared.schema.desktopPresentation
+            func probeDump(_ tag: String) {
+                let s = TidyController.shared
+                var cellInfo = "no-shelf"
+                if let grid = s.debugShelfForProbe?.layoutViewForDebug as? GridView,
+                   let c0 = grid.visibleCells.first as? GridCell {
+                    cellInfo = "cells=\(grid.visibleCells.count) entries=\(grid.entries.count) cap=\(SettingsCenter.shared.schema.desktopDanceIconCount) c0 \(c0.danceCellDebugInfo)"
+                }
+                print("[switch] \(tag) | \(s.danceDebugState) | \(cellInfo)")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                SettingsCenter.shared.update { $0.desktopPresentation = "layout" }
+                TidyController.shared.tidyOn()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { probeDump("step1 static grid") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                SettingsCenter.shared.update { $0.desktopPresentation = "dance" }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { probeDump("step2 dance") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.5) {
+                SettingsCenter.shared.update { $0.desktopPresentation = "game" }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 9.5) {
+                probeDump("step3 game(snake)")
+                SettingsCenter.shared.update { $0.desktopPresentation = savedPresentation }
+                NSApp.terminate(nil)
+            }
+        }
+        // 诊断：--tetris-probe 俄罗斯方块回归（§9.25）——
+        // 游戏呈现+gameMode=tetris 跑 20s，每 2s 打印棋盘摘要（落子/消行/仓满重开），
+        // 供外部 screencapture 抓棋盘视觉。§9.24：备份设置，退出前恢复。
+        if CommandLine.arguments.contains("--tetris-probe") {
+            setbuf(stdout, nil)
+            let saved = SettingsCenter.shared.schema
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                TidyController.shared.tidyOn()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                SettingsCenter.shared.update {
+                    $0.desktopPresentation = "game"
+                    $0.desktopGameMode = "tetris"
+                    $0.desktopDanceLabels = false
+                }
+            }
+            func tetrisDump(_ tag: String) {
+                print("[tetris] \(tag) | \(TetrisGame.debugSummary)")
+            }
+            for sec in [3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0, 19.0, 21.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + sec) { tetrisDump(String(sec)) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 22.0) {
+                SettingsCenter.shared.update {
+                    $0.desktopPresentation = saved.desktopPresentation
+                    $0.desktopGameMode = saved.desktopGameMode
+                    $0.desktopDanceLabels = saved.desktopDanceLabels
+                }
+                NSApp.terminate(nil)
+            }
+        }
+        // 诊断：--flip-probe 桌面分页回归（§9.23 排查「圆点被 Dock 挡住/翻页过渡」）——
+        // 静态网格 3s 时翻到第 2 页并驻留，供外部 screencapture 抓动画中间帧/落定帧。
+        // §9.24：备份 presentation，+10s 自动恢复并退出（不依赖外部 pkill）。
+        if CommandLine.arguments.contains("--flip-probe") {
+            setbuf(stdout, nil)
+            let savedPresentation = SettingsCenter.shared.schema.desktopPresentation
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                SettingsCenter.shared.update { $0.desktopPresentation = "layout" }
+                TidyController.shared.tidyOn()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                if let grid = TidyController.shared.debugShelfForProbe?.layoutViewForDebug as? GridView {
+                    print("[flip] before: cells=\(grid.visibleCells.count) page=\(grid.pageIndex) pages=\(grid.pageCount)")
+                    grid.flipPage(1)
+                    print("[flip] flipped -> page=\(grid.pageIndex)")
+                } else {
+                    print("[flip] no grid")
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) {
+                SettingsCenter.shared.update { $0.desktopPresentation = savedPresentation }
+                NSApp.terminate(nil)
+            }
+        }
         // 诊断：--layout-dump 用当前静态呈现收拢并打印格子 frame（对照截图用）
         if CommandLine.arguments.contains("--layout-dump") {
             setbuf(stdout, nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                 for line in TidyController.shared.debugCellFrames { print("[cells] \(line)") }
+                NSApp.terminate(nil)
+            }
+        }
+        // 诊断：--present-probe 呈现切换回归（§9.22 排查「标签开关无效/切静态仍舞动」）——
+        // 编程复刻用户操作序列：dance(标签关) → 标签开 → 标签关 → 切静态，逐步打印
+        // 引擎状态 + 格子舞姿/标签态。期望：标签随开关显隐；切静态后引擎停、格子回 iconView。
+        // §9.24：设置域统一后探针写的就是用户真实域——进入前备份，退出前恢复。
+        if CommandLine.arguments.contains("--present-probe") {
+            setbuf(stdout, nil)
+            let savedPresentation = SettingsCenter.shared.schema.desktopPresentation
+            let savedDanceMode = SettingsCenter.shared.schema.desktopDanceMode
+            let savedDanceLabels = SettingsCenter.shared.schema.desktopDanceLabels
+            func probeDump(_ tag: String) {
+                let s = TidyController.shared
+                let state = s.danceDebugState
+                let shelf = s.debugShelfForProbe
+                var cellInfo = "no-shelf"
+                if let grid = shelf?.layoutViewForDebug as? GridView,
+                   let c0 = grid.visibleCells.first as? GridCell {
+                    cellInfo = "c0 \(c0.danceCellDebugInfo)"
+                }
+                print("[present] \(tag) | \(state) | \(cellInfo)")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                SettingsCenter.shared.update {
+                    $0.desktopPresentation = "dance"
+                    $0.desktopDanceMode = "flash"
+                    $0.desktopDanceLabels = false
+                }
+                TidyController.shared.tidyOn()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { probeDump("step1 dance labels=off") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+                SettingsCenter.shared.update { $0.desktopDanceLabels = true }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.5) { probeDump("step2 labels=on") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
+                SettingsCenter.shared.update { $0.desktopDanceLabels = false }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 7.5) { probeDump("step3 labels=off again") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) {
+                SettingsCenter.shared.update { $0.desktopPresentation = "layout" }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 9.5) {
+                probeDump("step4 back to static")
+                SettingsCenter.shared.update {
+                    $0.desktopPresentation = savedPresentation
+                    $0.desktopDanceMode = savedDanceMode
+                    $0.desktopDanceLabels = savedDanceLabels
+                }
+                NSApp.terminate(nil)
+            }
+        }
+
+        // 诊断：--pause-probe 暂停回归（2026-12-12 排查「跳舞/游戏暂停时图标变网格排列」）——
+        // 编程复刻用户暂停序列：dance 起跳 → 3s 后置 paused=true 并广播 changedNotification
+        // （与 dancePauseClicked 完全一致）→ 检查定格姿势是否驻留。§9.24 探针备份/恢复现场。
+        if CommandLine.arguments.contains("--pause-probe") {
+            setbuf(stdout, nil)
+            let savedPresentation = SettingsCenter.shared.schema.desktopPresentation
+            let savedDanceMode = SettingsCenter.shared.schema.desktopDanceMode
+            func probeDump(_ tag: String) {
+                let s = TidyController.shared
+                let shelf = s.debugShelfForProbe
+                var cellInfo = "no-shelf"
+                if let grid = shelf?.layoutViewForDebug as? GridView {
+                    let cells = grid.visibleCells
+                    var xs: [CGFloat] = [], ys: [CGFloat] = []
+                    for c in cells.compactMap({ $0 as? GridCell }) {
+                        let O = c.frame.origin
+                        let pos = c.dancePoseLayer.position
+                        // 舞台坐标 P = O + pos（pos 为 cell 局部坐标）
+                        xs.append(O.x + pos.x); ys.append(O.y + pos.y)
+                    }
+                    if let x0 = xs.first {
+                        let spread = (xs.max() ?? 0) - (xs.min() ?? 0)
+                        let spreadY = (ys.max() ?? 0) - (ys.min() ?? 0)
+                        cellInfo = "P0=(\(Int(x0)),\(Int(ys.first ?? 0))) Pspread=(\(Int(spread)),\(Int(spreadY))) avgMid=(\(Int(xs.reduce(0,+)/CGFloat(max(xs.count,1)))),\(Int(ys.reduce(0,+)/CGFloat(max(ys.count,1)))))"
+                    }
+                }
+                print("[pause] \(tag) | paused=\(DanceSession.paused) | \(s.danceDebugState) | \(cellInfo)")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                SettingsCenter.shared.update {
+                    $0.desktopPresentation = "dance"   // 编舞用用户真实值（列队），只确保呈现=跳舞
+                }
+                TidyController.shared.tidyOn()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { probeDump("step1 dance running") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+                DanceSession.paused = true   // 复刻 dancePauseClicked：置位 + 广播
+                NotificationCenter.default.post(name: SettingsCenter.changedNotification, object: nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.5) { probeDump("step2 paused+1.5s") }
+            // 决定性实验：暂停态下隐藏探针 GridView——若屏幕网格消失=网格是它渲染的；
+            // 不消失=网格另有来源（Finder/其他视图）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.5) {
+                (TidyController.shared.debugShelfForProbe?.layoutViewForDebug as? GridView)?.isHidden = true
+                print("[pause] grid hidden")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 7.5) {
+                (TidyController.shared.debugShelfForProbe?.layoutViewForDebug as? GridView)?.isHidden = false
+                print("[pause] grid shown")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.5) { probeDump("step3 paused+4.5s") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 9.0) {
+                DanceSession.paused = false
+                NotificationCenter.default.post(name: SettingsCenter.changedNotification, object: nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.5) {
+                probeDump("step4 resumed")
+                SettingsCenter.shared.update {
+                    $0.desktopPresentation = savedPresentation
+                }
                 NSApp.terminate(nil)
             }
         }
@@ -336,7 +548,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
+// MARK: - §9.32 单实例（对齐 Windows M6.6：第二实例唤醒前台实例后静默退出）
+// 检测必须在任何面板/引擎创建之前（app.run() 之前）。诊断旗标（任意 "--" 开头参数）豁免：
+// selftest/探针不参与单实例——避免诊断运行与真实实例互踢、探针被唤醒逻辑干扰。
+private enum SingleInstance {
+    static let bundleID = "com.leanku.DeskHush"
+    static let activateName = Notification.Name("com.leanku.DeskHush.activate")
+}
+
+/// 是否已有本应用的另一个实例在跑（排除自身 pid）。
+/// .app 按 bundle id 匹配；裸诊断二进制（无 bundle id）回退按可执行文件名匹配
+/// （裸二进制与 .app 互踢，语义同属本应用）。竞态窗口极小，接受（tech-design §9.32）。
+private func hasRunningPeer() -> Bool {
+    let selfPid = ProcessInfo.processInfo.processIdentifier
+    if NSRunningApplication.runningApplications(withBundleIdentifier: SingleInstance.bundleID)
+        .contains(where: { $0.processIdentifier != selfPid }) {
+        return true
+    }
+    return NSWorkspace.shared.runningApplications.contains {
+        $0.processIdentifier != selfPid && $0.executableURL?.lastPathComponent == "DeskHush"
+    }
+}
+
 let app = NSApplication.shared
+if !CommandLine.arguments.contains(where: { $0.hasPrefix("--") }), hasRunningPeer() {
+    DistributedNotificationCenter.default().postNotificationName(
+        SingleInstance.activateName, object: nil, userInfo: nil, deliverImmediately: true)
+    exit(0)   // 第二实例无 UI 无弹窗，直接退出（对齐 Windows 第二实例 return 0）
+}
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

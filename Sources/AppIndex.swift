@@ -30,20 +30,32 @@ enum AppIndex {
     /// 组合前的原始扫描结果（文件夹成员需要从这里取，PRD §4.1 展开面板）
     static private(set) var rawEntries: [Entry] = []
     static private(set) var isLoaded = false
+    /// §9.20 M3：上次成功扫描时间（节流窗口基点，呼出路径 30s 内复用）
+    private static var lastScanAt = TimeInterval(0)
 
     /// 索引更新广播（load 完成 / recompose 后主线程发出）——桌面钉选层等常驻视图据此刷新
     /// （tech-design §8.6：修复"启动即收拢时索引未就绪、桌面层空白且永不刷新"的竞态）
     static let didUpdateNotification = Notification.Name("AppIndex.didUpdate")
 
-    /// 异步加载（每次呼出可重扫，M1 数据量小可接受；M2 改增量）
+    /// 异步加载。§9.20 M3：呼出路径每次重扫会产生 0.5~1s 后台 CPU 脉冲，短间隔呼出
+    /// 纯属重复——距上次成功扫描 <30s 时跳过（completion 仍回调，网格直接复用现 entries）；
+    /// force = true 不受节流（设置页重建索引等显式入口用）。首次扫描永远执行。
     /// 主线程回调；输出 = 扫描结果 + 文件夹组合 + 自定义顺序（tech-design §8.3）
-    static func load(completion: (() -> Void)? = nil) {
+    static func load(force: Bool = false, completion: (() -> Void)? = nil) {
+        if isLoaded, !force {
+            let now = CACurrentMediaTime()
+            if now - lastScanAt < 30 {
+                DispatchQueue.main.async { completion?() }
+                return
+            }
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             let scanned = scan()
             DispatchQueue.main.async {
                 rawEntries = scanned
                 entries = composed(from: scanned)
                 isLoaded = true
+                lastScanAt = CACurrentMediaTime()
                 NotificationCenter.default.post(name: didUpdateNotification, object: nil)
                 completion?()
             }
